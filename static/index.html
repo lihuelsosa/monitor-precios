@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monitor de Precios</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 class="brand">Monitor de Precios</h1>
+        <div class="live-status" id="liveStatus">
+          <span class="status-dot" id="statusDot"></span>
+          <span id="statusText">Iniciando monitor</span>
+        </div>
+        <span class="fx-readout" id="fxReadout"></span>
+      </div>
+      <div class="topbar-actions">
+        <select id="profileSelect" class="input" title="Perfil de caza activo">
+          <option value="sniper">Perfil: Francotirador</option>
+          <option value="arbitrage">Perfil: Reventa / Arbitraje</option>
+          <option value="deals">Perfil: Cazador de Gangas</option>
+        </select>
+        <button class="btn btn-ghost" id="btnSoundToggle" title="Activar o silenciar sonido en el navegador">Sonido activo</button>
+        <button class="btn btn-ghost" id="btnPauseResume">Pausar</button>
+        <button class="btn btn-primary" id="btnScanNow" title="Atajo: tecla R">Escanear ahora</button>
+      </div>
+    </header>
+
+    <div class="progress-rail" id="progressRail" hidden>
+      <div class="progress-bar" id="progressBar"></div>
+    </div>
+
+    <section class="metrics-strip" aria-label="Resumen">
+      <div class="metric-cell">
+        <span class="metric-label">Productos rastreados</span>
+        <strong class="metric-value" id="statProducts">0</strong>
+      </div>
+      <div class="metric-cell">
+        <span class="metric-label">Con stock</span>
+        <strong class="metric-value" id="statInStock">0</strong>
+      </div>
+      <div class="metric-cell">
+        <span class="metric-label">Alertas nuevas</span>
+        <strong class="metric-value metric-accent" id="statAlerts">0</strong>
+      </div>
+      <div class="metric-cell">
+        <span class="metric-label">Oportunidades</span>
+        <strong class="metric-value" id="statOpps">0</strong>
+      </div>
+      <div class="metric-cell">
+        <span class="metric-label">Tiendas activas</span>
+        <strong class="metric-value" id="statStores">0</strong>
+      </div>
+      <div class="metric-cell">
+        <span class="metric-label">Último ciclo</span>
+        <strong class="metric-value metric-time" id="statLastCycle">Pendiente</strong>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="alerts" role="tab">Alertas <span class="tab-count" id="tabAlertsCount">0</span></button>
+      <button class="tab" data-tab="opportunities" role="tab">Oportunidades <span class="tab-count" id="tabOppsCount">0</span></button>
+      <button class="tab" data-tab="changes" role="tab">Cambios <span class="tab-count muted" id="tabChangesCount">0</span></button>
+      <button class="tab" data-tab="explorer" role="tab">Explorador</button>
+      <button class="tab" data-tab="watchlist" role="tab">Seguimiento</button>
+      <button class="tab" data-tab="settings" role="tab">Tiendas y Config</button>
+    </nav>
+
+    <main class="main-content">
+      <!-- TAB 1: ALERTS -->
+      <section class="tab-panel active" id="panel-alerts">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <select id="alertTypeFilter" class="input">
+              <option value="">Todos los tipos</option>
+              <option value="spec_outlier">Error fuera de escala (segmento)</option>
+              <option value="price_error">Posible error de precio</option>
+              <option value="market_outlier">Anomalía de mercado</option>
+              <option value="historical_drop">Caída histórica fuerte</option>
+              <option value="watchlist_hit">Objetivo de seguimiento</option>
+              <option value="list_discount">Descuento extremo vs. lista</option>
+              <option value="digit_error">Posible falta de ceros</option>
+            </select>
+            <select id="alertStoreFilter" class="input">
+              <option value="">Todas las tiendas</option>
+            </select>
+            <select id="alertSortFilter" class="input">
+              <option value="recent">Más recientes</option>
+              <option value="score">Mayor puntaje</option>
+            </select>
+            <label class="checkbox-label">
+              <input type="checkbox" id="alertOnlyUnacked"> Solo sin leer
+            </label>
+          </div>
+          <div class="toolbar-group">
+            <button class="btn btn-ghost" id="btnAckAll">Marcar todas leídas</button>
+          </div>
+        </div>
+        <div id="alertsList" class="alerts-list"></div>
+      </section>
+
+      <!-- TAB 2: OPPORTUNITIES RADAR -->
+      <section class="tab-panel" id="panel-opportunities">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <select id="oppMinSavings" class="input">
+              <option value="35" selected>35% o más debajo del mercado (solo fuertes)</option>
+              <option value="50">50% o más debajo del mercado (brutales)</option>
+              <option value="25">25% o más debajo del mercado</option>
+            </select>
+            <select id="oppMinCsi" class="input">
+              <option value="0">Cualquier financiación</option>
+              <option value="3">3+ cuotas sin interés</option>
+              <option value="6">6+ cuotas sin interés</option>
+              <option value="12">12+ cuotas sin interés</option>
+              <option value="18">18+ cuotas sin interés</option>
+            </select>
+            <select id="oppStore" class="input">
+              <option value="">Todas las tiendas</option>
+            </select>
+          </div>
+        </div>
+
+        <h2 class="section-title">Debajo del consenso multi-tienda</h2>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Producto</th>
+                <th>Tienda y financiación</th>
+                <th class="num">Precio actual</th>
+                <th class="num">Consenso mercado</th>
+                <th class="num">Ahorro</th>
+                <th class="actions-col">Acción</th>
+              </tr>
+            </thead>
+            <tbody id="oppDealsBody"></tbody>
+          </table>
+        </div>
+
+        <h2 class="section-title section-gap">Mínimos históricos observados</h2>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Producto</th>
+                <th>Tienda y financiación</th>
+                <th class="num">Mínimo actual</th>
+                <th class="num">Mediana histórica</th>
+                <th class="num">Caída</th>
+                <th class="actions-col">Acción</th>
+              </tr>
+            </thead>
+            <tbody id="oppAtlBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 3: LIVE PRICE CHANGES RADAR -->
+      <section class="tab-panel" id="panel-changes">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <select id="chgDirection" class="input">
+              <option value="drop">Solo bajadas de precio</option>
+              <option value="all">Bajadas y subidas</option>
+              <option value="rise">Solo subidas</option>
+            </select>
+            <select id="chgMinPct" class="input">
+              <option value="3">3% o más</option>
+              <option value="10" selected>10% o más</option>
+              <option value="20">20% o más</option>
+              <option value="35">35% o más</option>
+            </select>
+            <select id="chgStore" class="input">
+              <option value="">Todas las tiendas</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <span class="table-meta" id="shieldReadout"></span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Producto</th>
+                <th>Tienda y momento</th>
+                <th class="num">Precio anterior</th>
+                <th class="num">Precio nuevo</th>
+                <th class="num">Cambio</th>
+                <th class="actions-col">Acción</th>
+              </tr>
+            </thead>
+            <tbody id="changesBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 4: EXPLORER -->
+      <section class="tab-panel" id="panel-explorer">
+        <div class="category-bar" id="categoryBar">
+          <button class="cat-btn active" data-cat="">Todo</button>
+          <button class="cat-btn" data-cat="tv">Smart TV</button>
+          <button class="cat-btn" data-cat="phone">Celulares</button>
+          <button class="cat-btn" data-cat="notebook">Notebooks</button>
+          <button class="cat-btn" data-cat="gpu">Placas de Video</button>
+          <button class="cat-btn" data-cat="cpu">Procesadores</button>
+          <button class="cat-btn" data-cat="monitor">Monitores</button>
+          <button class="cat-btn" data-cat="console">Consolas</button>
+          <button class="cat-btn" data-cat="audio">Audio</button>
+          <button class="cat-btn" data-cat="electro">Electrodomésticos</button>
+        </div>
+
+        <div class="toolbar">
+          <div class="toolbar-group grow">
+            <input type="search" id="expSearch" class="input input-search" placeholder="Buscar producto, marca o tienda (atajo: /)">
+            <select id="expStore" class="input">
+              <option value="">Todas las tiendas</option>
+            </select>
+            <select id="expMinCsi" class="input">
+              <option value="0">Cuotas: todas</option>
+              <option value="3">3+ CSI</option>
+              <option value="6">6+ CSI</option>
+              <option value="12">12+ CSI</option>
+              <option value="18">18+ CSI</option>
+            </select>
+            <select id="expMinDiscount" class="input">
+              <option value="0">Cualquier descuento</option>
+              <option value="20">20% o más</option>
+              <option value="40">40% o más</option>
+              <option value="60">60% o más</option>
+            </select>
+            <select id="expSort" class="input">
+              <option value="drop">Mayor caída histórica</option>
+              <option value="discount">Mayor descuento vs. lista</option>
+              <option value="csi">Más cuotas sin interés</option>
+              <option value="effective_asc">Menor precio efectivo (con cuotas)</option>
+              <option value="price_asc">Menor precio</option>
+              <option value="price_desc">Mayor precio</option>
+              <option value="recent">Cambio reciente</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="expInStock" checked> Con stock
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="expOfficialOnly"> Solo vendedor oficial
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="expAtlOnly"> Mínimo histórico
+            </label>
+            <button class="btn btn-ghost" id="btnExportCsv">Exportar CSV</button>
+          </div>
+        </div>
+        <div class="table-meta" id="explorerMeta"></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Producto</th>
+                <th>Tienda y financiación</th>
+                <th class="num">Precio actual</th>
+                <th class="num">Referencia</th>
+                <th class="num">Variación</th>
+                <th class="actions-col">Acción</th>
+              </tr>
+            </thead>
+            <tbody id="explorerBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 5: WATCHLIST -->
+      <section class="tab-panel" id="panel-watchlist">
+        <div class="split-grid">
+          <form class="card-block" id="ruleForm">
+            <h2 class="section-title">Nueva regla de seguimiento</h2>
+            <div class="presets-block">
+              <span class="presets-label">Plantillas rápidas</span>
+              <div class="presets-row" id="watchPresets">
+                <button type="button" class="btn btn-sm" data-preset="ps5">PS5 / Switch</button>
+                <button type="button" class="btn btn-sm" data-preset="gpu">Placas RTX / RX</button>
+                <button type="button" class="btn btn-sm" data-preset="tv">Smart TV 55+ OLED/QLED</button>
+                <button type="button" class="btn btn-sm" data-preset="notebook">Notebooks</button>
+                <button type="button" class="btn btn-sm" data-preset="phone">Galaxy S / iPhone</button>
+                <button type="button" class="btn btn-sm" data-preset="monitor">Monitor 144Hz+</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>Modo de seguimiento</label>
+              <select id="ruleType" class="input">
+                <option value="keyword">Por palabras clave en todas las tiendas</option>
+                <option value="url">Por URL directa de producto</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>Nombre descriptivo</label>
+              <input type="text" id="ruleName" class="input" placeholder="Ej. PlayStation 5 o Notebook gamer" required>
+            </div>
+            <div id="keywordFields">
+              <div class="form-row">
+                <label>Palabras clave (comas para alternativas)</label>
+                <input type="text" id="ruleKeyword" class="input" placeholder="Ej. playstation 5, ps5 slim">
+              </div>
+              <div class="form-row">
+                <label>Excluir palabras (opcional, separadas por coma)</label>
+                <input type="text" id="ruleExclude" class="input" placeholder="Ej. joystick, funda, juego, soporte">
+              </div>
+              <div class="form-row">
+                <label>Tienda (opcional)</label>
+                <select id="ruleStore" class="input">
+                  <option value="">Todas las tiendas activas</option>
+                </select>
+              </div>
+            </div>
+            <div id="urlFields" hidden>
+              <div class="form-row">
+                <label>URL exacta del producto</label>
+                <div class="inline-field">
+                  <input type="url" id="ruleUrl" class="input" placeholder="https://www.fravega.com/p/...">
+                  <button type="button" class="btn btn-ghost" id="btnProbeUrl">Probar URL</button>
+                </div>
+                <div class="probe-result" id="probeResult"></div>
+              </div>
+              <div class="form-row">
+                <label>Avisar si cae al menos (%)</label>
+                <input type="number" id="ruleMinDrop" class="input" value="25" min="5" max="95">
+              </div>
+            </div>
+            <div class="form-row">
+              <label>Precio máximo objetivo en ARS (opcional)</label>
+              <input type="number" id="ruleMaxPrice" class="input" placeholder="Ej. 800000" min="1" step="1000">
+            </div>
+            <div class="form-row">
+              <label>Precio máximo objetivo en USD (autoajustable al dólar en vivo)</label>
+              <input type="number" id="ruleMaxPriceUsd" class="input" placeholder="Ej. 550" min="1" step="10">
+            </div>
+            <button type="submit" class="btn btn-primary">Guardar regla</button>
+          </form>
+
+          <div class="card-block">
+            <div class="section-head-row">
+              <h2 class="section-title">Reglas activas</h2>
+              <div class="row-actions">
+                <button type="button" class="btn btn-sm" id="btnExportRules">Exportar JSON</button>
+                <button type="button" class="btn btn-sm" id="btnImportRules">Importar JSON</button>
+                <input type="file" id="importRulesFile" accept=".json,application/json" hidden>
+              </div>
+            </div>
+            <div id="rulesList" class="rules-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: STORES & SETTINGS -->
+      <section class="tab-panel" id="panel-settings">
+        <div class="settings-section">
+          <div class="section-head">
+            <h2 class="section-title">Tiendas monitoreadas</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Activa</th>
+                  <th>Tienda</th>
+                  <th>Conector</th>
+                  <th class="num">Productos</th>
+                  <th class="num">Latencia</th>
+                  <th>Último escaneo</th>
+                  <th class="actions-col">Acción</th>
+                </tr>
+              </thead>
+              <tbody id="storesTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="section-head">
+            <h2 class="section-title">Umbrales autocalibrados del Francotirador</h2>
+          </div>
+          <p class="helper-copy">
+            El monitor calcula en vivo el piso real (percentil 10) de cada segmento de electrónica. Si aparece un producto nuevo o exclusivo (con envío confirmado a tu CP) por debajo del umbral de disparo, salta alerta crítica al instante incluso sin historial previo.
+          </p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Segmento</th>
+                  <th class="num">Modelos vivos</th>
+                  <th class="num">Piso real (p10)</th>
+                  <th class="num">Mediana real</th>
+                  <th class="num">Dispara alerta debajo de</th>
+                </tr>
+              </thead>
+              <tbody id="sniperBenchmarksBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <form id="settingsForm" class="settings-grid">
+          <div class="card-block">
+            <h2 class="section-title">Detección, velocidad y ubicación</h2>
+            <div class="form-row">
+              <label>Tu Código Postal (verifica envío real en Frávega y tiendas VTEX)</label>
+              <input type="text" id="setPostalCode" class="input" placeholder="Ej. 1425, 5000, 2000, 1900" maxlength="8">
+            </div>
+            <div class="form-row">
+              <label>Intervalo escaneo completo de todas las tiendas (minutos)</label>
+              <input type="number" id="setInterval" class="input" min="1" max="60">
+            </div>
+            <div class="form-row">
+              <label>Carril rápido para Watchlist y ofertas principales (segundos)</label>
+              <input type="number" id="setFastLaneSec" class="input" min="30" max="600">
+            </div>
+            <div class="form-row">
+              <label>Tasa mensual para calcular precio efectivo en cuotas sin interés (%)</label>
+              <input type="number" id="setCsiRate" class="input" min="0" max="15" step="0.5">
+            </div>
+            <div class="form-row">
+              <label>Cotización dólar de referencia</label>
+              <select id="setUsdSource" class="input">
+                <option value="bolsa">Dólar MEP (Bolsa)</option>
+                <option value="blue">Dólar Blue</option>
+                <option value="oficial">Dólar Oficial</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>Valor real mínimo del producto para alertar (ARS — ignora cosas baratas)</label>
+              <input type="number" id="setMinRefPrice" class="input" min="0" step="25000">
+            </div>
+            <div class="form-row">
+              <label>Umbral caída histórica fuerte (%)</label>
+              <input type="number" id="setHistDrop" class="input" min="10" max="95">
+            </div>
+            <div class="form-row">
+              <label>Umbral posible error de precio (%)</label>
+              <input type="number" id="setBugDrop" class="input" min="20" max="99">
+            </div>
+            <div class="form-row">
+              <label>Umbral anomalía cruzada entre tiendas (% debajo del mercado)</label>
+              <input type="number" id="setMarketOutlierPct" class="input" min="25" max="95">
+            </div>
+            <div class="form-row">
+              <label>Umbral descuento extremo vs. lista (% — solo si activás el tilde abajo)</label>
+              <input type="number" id="setListDisc" class="input" min="20" max="99">
+            </div>
+            <div class="form-row">
+              <label>Precio de lista mínimo para alerta vs. lista (ARS)</label>
+              <input type="number" id="setMinListPrice" class="input" min="0" step="5000">
+            </div>
+            <div class="form-row">
+              <label>Enfriamiento entre alertas repetidas (horas)</label>
+              <input type="number" id="setCooldown" class="input" min="1" max="72">
+            </div>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setFastLaneEnabled"> Activar carril rápido de alta frecuencia
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setTurboHours"> Modo Turbo automático en horarios pico (23:50–01:45 y 08:55–11:30 cada 30 s)
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setVerifyDelivery"> Verificar disponibilidad real para mi Código Postal antes de alertar
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setMarketOutlierEnabled"> Activar detector de anomalías cruzando precios entre tiendas
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setSpecOutlierEnabled"> Activar detector autocalibrado por segmento (60%+ debajo del piso real p10)
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setListDiscEnabled"> Alertar también por precio tachado de lista (desactivado para evitar listas infladas)
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setDigitErrorEnabled"> Activar detector estricto de falta de ceros (solo oficiales &lt; $45.000)
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setOfficialOnly"> Solo vendedor oficial para alertas vs. precio de lista
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setExcludeAcc"> Ignorar accesorios comunes (fundas, cables, templados, mochilas)
+            </label>
+          </div>
+
+          <div class="card-block">
+            <h2 class="section-title">Notificaciones y Bot de Telegram</h2>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setWinToast"> Notificación nativa de Windows (máx. 1 cada 20 s)
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setWinSound"> Aviso sonoro local en Windows
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setAutoOpen"> Abrir pestaña automáticamente ante error crítico (solo abre el link)
+            </label>
+
+            <hr class="divider">
+
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setTgEnabled"> Enviar alertas por Telegram
+            </label>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setTgCommands"> Permitir controlar el monitor desde Telegram (solo tu Chat ID)
+            </label>
+            <div class="form-row">
+              <label>Telegram Bot Token (de @BotFather)</label>
+              <input type="password" id="setTgToken" class="input" placeholder="123456:ABC-DEF...">
+            </div>
+            <div class="form-row">
+              <label>Telegram Chat ID</label>
+              <input type="text" id="setTgChat" class="input" placeholder="Ej. 123456789">
+            </div>
+            <p class="helper-copy">
+              Comandos en tu bot: <code>/estado</code>, <code>/buscar rtx 5070</code>, <code>/ofertas</code>, <code>/seguir ps5 900000</code>, <code>/reglas</code>, <code>/escanear</code>, <code>/pausar</code>, <code>/reanudar</code>.
+            </p>
+
+            <hr class="divider">
+
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setDiscordEnabled"> Enviar alertas por Discord Webhook
+            </label>
+            <div class="form-row">
+              <label>Discord Webhook URL</label>
+              <input type="password" id="setDiscordUrl" class="input" placeholder="https://discord.com/api/webhooks/...">
+            </div>
+
+            <div class="btn-row">
+              <button type="button" class="btn btn-ghost" id="btnTestNotif">Enviar alerta de prueba</button>
+              <button type="button" class="btn btn-ghost" id="btnSimBug">Simular error bruto</button>
+              <span class="inline-note" id="testNotifResult"></span>
+            </div>
+          </div>
+
+          <div class="card-block full-span">
+            <h2 class="section-title">Mercado Libre Argentina (Asistente OAuth 2.0 + PKCE)</h2>
+            <p class="helper-copy">
+              Creá una app gratuita en <a href="https://developers.mercadolibre.com.ar/devcenter" target="_blank" rel="noopener">developers.mercadolibre.com.ar/devcenter</a>
+              con Redirect URI <code>https://localhost:8765/ml-callback</code> (activá permiso de lectura y <em>offline_access</em> para renovación automática).
+              Luego completá <strong>Client ID</strong> y <strong>Client Secret</strong> y seguí los 2 pasos:
+            </p>
+            <div class="ml-grid">
+              <div class="form-row">
+                <label>Client ID (APP ID)</label>
+                <input type="text" id="setMlClientId" class="input" placeholder="Ej. 1234567890123456">
+              </div>
+              <div class="form-row">
+                <label>Client Secret</label>
+                <input type="password" id="setMlClientSecret" class="input" placeholder="Tu Secret Key de DevCenter">
+              </div>
+              <div class="form-row">
+                <label>Redirect URI (debe coincidir exactamente con DevCenter)</label>
+                <input type="url" id="setMlRedirectUri" class="input" placeholder="https://localhost:8765/ml-callback">
+              </div>
+              <div class="form-row">
+                <label>Paso 2: Pegá acá la URL completa a la que te redirigió ML (o el código TG-...)</label>
+                <input type="text" id="mlAuthCodeInput" class="input" placeholder="https://localhost:8765/ml-callback?code=TG-...">
+              </div>
+            </div>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="setMlUsePkce" checked> Usar PKCE (S256) — dejalo activo si tu app de DevCenter exige PKCE
+            </label>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" id="btnMlStartAuth">1. Abrir autorización en Mercado Libre</button>
+              <button type="button" class="btn btn-ghost" id="btnMlExchange">2. Canjear código y activar</button>
+              <button type="button" class="btn btn-ghost" id="btnMlTestToken">Probar token actual</button>
+            </div>
+            <div class="probe-result" id="mlOauthStatus"></div>
+
+            <hr class="divider">
+
+            <div class="ml-grid">
+              <div class="form-row">
+                <label>Access Token (se completa solo al canjear, o pegalo manual)</label>
+                <input type="password" id="setMlToken" class="input" placeholder="APP_USR-...">
+              </div>
+              <div class="form-row">
+                <label>Refresh Token (renovación automática cada 6 h)</label>
+                <input type="password" id="setMlRefresh" class="input" placeholder="TG-...">
+              </div>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary">Guardar configuración</button>
+              <span class="inline-note" id="settingsSavedNote"></span>
+            </div>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Product Detail, History & Cross-Store Comparator Modal -->
+  <div class="modal-backdrop" id="historyModal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="modalTitle">Detalle del producto</h3>
+          <div class="modal-sub" id="modalSub"></div>
+          <div class="modal-sub" id="modalDelivery"></div>
+        </div>
+        <button class="btn btn-ghost" id="modalClose">Cerrar</button>
+      </div>
+      <div id="modalChart" class="chart-box"></div>
+      <div class="compare-section">
+        <h4 class="compare-title">Comparación en otras tiendas monitoreadas</h4>
+        <div id="modalCompare" class="compare-list"></div>
+      </div>
+      <div class="modal-footer">
+        <div id="modalStats" class="modal-stats"></div>
+        <div class="row-actions">
+          <a id="modalMlLink" class="btn btn-ghost" href="#" target="_blank" rel="noopener">Buscar en Mercado Libre</a>
+          <a id="modalCartLink" class="btn btn-ghost" href="#" target="_blank" rel="noopener" hidden>Directo al carrito</a>
+          <a id="modalLink" class="btn btn-primary" href="#" target="_blank" rel="noopener">Abrir en tienda</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

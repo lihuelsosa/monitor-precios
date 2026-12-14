@@ -1,0 +1,1289 @@
+const state = {
+  tab: "alerts",
+  categoryGroup: "",
+  browserSound: true,
+  stores: [],
+  runtime: {},
+  fx: { active_rate: 1665, active_source: "bolsa", mep: 1665, blue: 1680, oficial: 1655 },
+  settings: {},
+  explorerTimer: null,
+};
+
+const ALERT_LABELS = {
+  spec_outlier: "Error fuera de escala",
+  digit_error: "Posible falta de ceros",
+  price_error: "Posible error de precio",
+  market_outlier: "Anomalía de mercado",
+  historical_drop: "Caída histórica fuerte",
+  watchlist_hit: "Objetivo alcanzado",
+  list_discount: "Descuento extremo vs. lista",
+};
+
+const WATCH_PRESETS = {
+  ps5: {
+    name: "Consolas PS5 / Switch",
+    keyword: "consola playstation 5, ps5 slim, nintendo switch oled",
+    exclude: "juego, game, control, joystick, dualsense, funda, cover, cubierta, soporte, base, cargador, cable, auricular, estuche",
+    max_price: "",
+    max_price_usd: 550,
+  },
+  gpu: {
+    name: "Placas RTX / RX",
+    keyword: "rtx 4060, rtx 4070, rtx 5060, rtx 5070, rx 7700, rx 7800, rx 9070",
+    exclude: "notebook, pc armada, soporte, riser, cable, waterblock",
+    max_price: "",
+    max_price_usd: 480,
+  },
+  tv: {
+    name: "Smart TV 55+ OLED o QLED",
+    keyword: "tv 55 oled, tv 55 qled, tv 65 oled, tv 65 qled, smart tv 55, smart tv 65",
+    exclude: "soporte, control, remoto, cable, tira led",
+    max_price: "",
+    max_price_usd: 420,
+  },
+  notebook: {
+    name: "Notebooks en oferta fuerte",
+    keyword: "notebook ryzen, notebook core i5, notebook core i7, macbook air",
+    exclude: "funda, mochila, maletin, base, cooler, soporte, cargador, bateria, caddy, cobertor, hardshell, armado",
+    max_price: "",
+    max_price_usd: 380,
+  },
+  phone: {
+    name: "Samsung Galaxy S / iPhone",
+    keyword: "galaxy s25, galaxy s26, iphone 15, iphone 16, iphone 17, motorola edge",
+    exclude: "funda, vidrio, templado, film, cargador, cable, auricular, soporte, protector, silicone, silicona, case",
+    max_price: "",
+    max_price_usd: 480,
+  },
+  monitor: {
+    name: "Monitores Gamer 144Hz+",
+    keyword: "monitor 144hz, monitor 165hz, monitor 180hz, monitor 240hz, monitor oled",
+    exclude: "soporte, brazo, cable, adaptador, limpiador",
+    max_price: "",
+    max_price_usd: 180,
+  },
+};
+
+function fmtARS(val) {
+  if (val === null || val === undefined || isNaN(val)) return "-";
+  return "$" + Math.round(Number(val)).toLocaleString("es-AR");
+}
+
+function fmtUSD(val) {
+  const rate = Number(state.fx?.active_rate || 0);
+  if (!rate || !val || isNaN(val)) return "";
+  return "US$ " + Math.round(Number(val) / rate).toLocaleString("es-AR");
+}
+
+function fmtCSI(maxCsi, csiVal, effPrice = 0, fullPrice = 0) {
+  const n = Number(maxCsi || 0);
+  const v = Number(csiVal || 0);
+  if (n < 2 || v <= 0) return "";
+  const base = `${n} cuotas sin interés de ${fmtARS(v)}`;
+  if (effPrice > 0 && fullPrice > 0 && effPrice < fullPrice * 0.96) {
+    return `${base} (equiv. contado ${fmtARS(effPrice)})`;
+  }
+  return base;
+}
+
+function fmtRelative(iso) {
+  if (!iso) return "Sin datos";
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return iso;
+  const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+  if (diffSec < 60) return "hace segundos";
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `hace ${min} min`;
+  const hrs = Math.floor(min / 60);
+  if (hrs < 24) return `hace ${hrs} h`;
+  return dt.toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function esc(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function mlSearchUrl(title) {
+  const clean = String(title || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9\s]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .slice(0, 7)
+    .join("-");
+  return `https://listado.mercadolibre.com.ar/${encodeURIComponent(clean)}`;
+}
+
+function playBrowserChime(urgent) {
+  if (!state.browserSound) return;
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const notes = urgent ? [880, 1174, 1568] : [740, 987];
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.08, ctx.currentTime + i * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.11 + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + i * 0.11);
+      osc.stop(ctx.currentTime + i * 0.11 + 0.19);
+    });
+  } catch (_) {}
+}
+
+function showCornerToast(title, body, url, critical = false) {
+  const stack = document.getElementById("toastStack");
+  const el = document.createElement("div");
+  el.className = "toast-item" + (critical ? " critical" : "");
+  el.innerHTML = `
+    <div class="toast-title">${esc(title)}</div>
+    <div class="toast-body">${esc(body)}${url ? ` <a href="${esc(url)}" target="_blank" rel="noopener">Abrir</a>` : ""}</div>
+  `;
+  stack.prepend(el);
+  setTimeout(() => el.remove(), 9000);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || `Error HTTP ${res.status}`);
+  }
+  return data;
+}
+
+// ---------- Tabs ----------
+function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${tab}`));
+  if (tab === "alerts") loadAlerts();
+  if (tab === "opportunities") loadOpportunities();
+  if (tab === "changes") loadChanges();
+  if (tab === "explorer") loadExplorer();
+  if (tab === "watchlist") loadWatchRules();
+  if (tab === "settings") {
+    loadStatus();
+    loadSettings();
+    loadSniperRadar();
+  }
+}
+
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+// Global keyboard shortcuts
+document.addEventListener("keydown", (e) => {
+  const tag = (e.target.tagName || "").toLowerCase();
+  const inField = tag === "input" || tag === "textarea" || tag === "select";
+  if (e.key === "Escape") {
+    document.getElementById("historyModal").hidden = true;
+    return;
+  }
+  if (inField) return;
+  if (e.key === "/") {
+    e.preventDefault();
+    switchTab("explorer");
+    document.getElementById("expSearch").focus();
+  } else if (e.key === "r" || e.key === "R") {
+    e.preventDefault();
+    api("/api/scan/now", { method: "POST", body: JSON.stringify({}) });
+  }
+});
+
+// ---------- Status & Stores ----------
+function renderRuntime(rt) {
+  state.runtime = rt || {};
+  const dot = document.getElementById("statusDot");
+  const txt = document.getElementById("statusText");
+  const rail = document.getElementById("progressRail");
+  const bar = document.getElementById("progressBar");
+  const btnPause = document.getElementById("btnPauseResume");
+
+  dot.className = "status-dot";
+  if (rt.scanning) {
+    dot.classList.add("scanning");
+    const done = rt.cycle_progress?.done ?? 0;
+    const total = Math.max(1, rt.cycle_progress?.total ?? 1);
+    const pct = Math.round((done / total) * 100);
+    txt.textContent = rt.current_store
+      ? `${rt.current_store} (${done} de ${total})`
+      : `Escaneando tiendas (${done} de ${total})`;
+    rail.hidden = false;
+    bar.style.width = `${Math.max(8, pct)}%`;
+  } else if (rt.paused) {
+    dot.classList.add("paused");
+    txt.textContent = "Monitor en pausa";
+    rail.hidden = true;
+  } else {
+    const turboTag = rt.turbo_active ? " en Modo Turbo (30 s)" : "";
+    txt.textContent = rt.next_cycle_at
+      ? `Activo${turboTag}, próximo ciclo a las ${new Date(rt.next_cycle_at).toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" })}`
+      : `Activo${turboTag}`;
+    rail.hidden = true;
+  }
+  btnPause.textContent = rt.paused ? "Reanudar" : "Pausar";
+  if (rt.hunting_profile) {
+    const ps = document.getElementById("profileSelect");
+    if (ps) ps.value = rt.hunting_profile;
+  }
+  if (rt.shield) {
+    const sh = document.getElementById("shieldReadout");
+    if (sh) {
+      sh.textContent = `Escudo CP: ${rt.shield.ghosts_blocked || 0} fantasmas y ${rt.shield.stale_prices_blocked || 0} cachés viejas bloqueadas`;
+    }
+  }
+  if (rt.opportunities_count !== undefined) {
+    document.getElementById("statOpps").textContent = Number(rt.opportunities_count).toLocaleString("es-AR");
+    document.getElementById("tabOppsCount").textContent = Number(rt.opportunities_count).toLocaleString("es-AR");
+  }
+}
+
+function populateStoreDropdowns(stores) {
+  const targets = ["alertStoreFilter", "oppStore", "chgStore", "expStore", "ruleStore"];
+  targets.forEach((id) => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    const prev = sel.value;
+    const firstText = sel.options[0]?.textContent || "Todas las tiendas";
+    sel.innerHTML = `<option value="">${esc(firstText)}</option>` +
+      stores.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("");
+    sel.value = prev;
+  });
+}
+
+function renderStoresTable(stores) {
+  const tbody = document.getElementById("storesTableBody");
+  tbody.innerHTML = stores
+    .map((s) => {
+      const last = s.last_scan;
+      let statusHtml = `<span class="muted">Sin escanear</span>`;
+      let latencyText = "-";
+      if (last) {
+        if (last.duration_ms) {
+          latencyText = last.duration_ms >= 1000 ? `${(last.duration_ms / 1000).toFixed(1)} s` : `${last.duration_ms} ms`;
+        }
+        if (last.status === "ok") {
+          statusHtml = `${fmtRelative(last.finished_at || last.started_at)}, ${last.products_seen} vistos`;
+        } else if (last.status === "running") {
+          statusHtml = `<span class="text-amber">Escaneando</span>`;
+        } else {
+          statusHtml = `<span class="text-red" title="${esc(last.error_message)}">Error: ${esc((last.error_message || "").slice(0, 65))}</span>`;
+        }
+      } else if (s.requires_auth) {
+        statusHtml = `<span class="muted">Requiere token OAuth abajo</span>`;
+      }
+
+      return `
+        <tr>
+          <td>
+            <input type="checkbox" class="store-toggle" data-store="${esc(s.id)}" ${s.enabled ? "checked" : ""}>
+          </td>
+          <td><strong>${esc(s.name)}</strong></td>
+          <td class="muted">${esc(s.adapter.toUpperCase())}</td>
+          <td class="num">${Number(s.products_count).toLocaleString("es-AR")}</td>
+          <td class="num muted">${esc(latencyText)}</td>
+          <td>${statusHtml}</td>
+          <td class="actions-col">
+            <button class="btn btn-sm" data-scan-store="${esc(s.id)}">Escanear</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll(".store-toggle").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      const sid = chk.dataset.store;
+      await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ enabled_stores: { [sid]: chk.checked } }),
+      });
+      loadStatus();
+    });
+  });
+
+  tbody.querySelectorAll("[data-scan-store]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api("/api/scan/now", {
+        method: "POST",
+        body: JSON.stringify({ store_id: btn.dataset.scanStore }),
+      });
+      showCornerToast("Escaneo iniciado", `Consultando ${btn.dataset.scanStore}...`);
+    });
+  });
+}
+
+async function loadStatus() {
+  const data = await api("/api/status");
+  state.stores = data.stores || [];
+  if (data.fx) {
+    state.fx = data.fx;
+    const srcLabel = data.fx.active_source === "blue" ? "Blue" : data.fx.active_source === "oficial" ? "Oficial" : "MEP";
+    document.getElementById("fxReadout").textContent = `Dólar ${srcLabel} ${fmtARS(data.fx.active_rate)}`;
+  }
+  renderRuntime(data.runtime);
+
+  document.getElementById("statProducts").textContent = Number(data.stats.total_products).toLocaleString("es-AR");
+  document.getElementById("statInStock").textContent = Number(data.stats.in_stock_products).toLocaleString("es-AR");
+  document.getElementById("statAlerts").textContent = Number(data.stats.unacked_alerts).toLocaleString("es-AR");
+  document.getElementById("tabAlertsCount").textContent = Number(data.stats.unacked_alerts).toLocaleString("es-AR");
+  document.getElementById("tabChangesCount").textContent = Number(data.stats.recent_drops || 0).toLocaleString("es-AR");
+  document.getElementById("statStores").textContent = String(data.stats.enabled_stores);
+  document.getElementById("statLastCycle").textContent = data.runtime.last_cycle_at
+    ? fmtRelative(data.runtime.last_cycle_at)
+    : "Primer ciclo";
+
+  populateStoreDropdowns(state.stores);
+  renderStoresTable(state.stores);
+}
+
+// ---------- Alerts ----------
+async function loadAlerts() {
+  const type = document.getElementById("alertTypeFilter").value;
+  const store = document.getElementById("alertStoreFilter").value;
+  const sort = document.getElementById("alertSortFilter").value;
+  const unacked = document.getElementById("alertOnlyUnacked").checked;
+  const qs = new URLSearchParams({
+    alert_type: type,
+    store_id: store,
+    sort_by: sort,
+    only_unacked: String(unacked),
+    limit: "120",
+  });
+  const data = await api(`/api/alerts?${qs}`);
+  const box = document.getElementById("alertsList");
+
+  if (!data.items.length) {
+    box.innerHTML = `<div class="empty-state">Sin errores brutos en este momento. El monitor está cazando desplomes reales de 55%+ o precios muy por debajo del resto de las tiendas en electrónica de $200.000+ (con envío verificado a tu Código Postal). Apenas aparezca un precio bug real, salta acá y te avisa al instante.</div>`;
+    return;
+  }
+
+  box.innerHTML = data.items
+    .map((a) => {
+      const kickerClass = a.severity === "critical" ? "kicker-critical" : a.severity === "high" ? "kicker-high" : "kicker-medium";
+      const label = ALERT_LABELS[a.alert_type] || "Alerta de precio";
+      const scoreText = a.score ? `, puntaje ${a.score}` : "";
+      const diagPart = a.error_tag ? `, ${a.error_tag}` : "";
+      const marginPart = a.margin_ars > 0 ? `Ahorro estimado ${fmtARS(a.margin_ars)} (${fmtUSD(a.margin_ars)})` : "";
+      const liqPart = a.liquidity ? `liquidez ${a.liquidity}` : "";
+      const quantLine = [marginPart, liqPart].filter(Boolean).join(", ");
+      const sellerPart = a.seller_name && a.seller_name.toLowerCase() !== a.store_name.toLowerCase()
+        ? `, vendido por ${a.seller_name}`
+        : "";
+      const csiText = fmtCSI(a.max_csi, a.csi_value);
+      const imgHtml = a.image_url
+        ? `<img class="thumb" src="${esc(a.image_url)}" alt="" loading="lazy">`
+        : `<div class="thumb-placeholder"></div>`;
+      const cartBtn = a.cart_url
+        ? `<a class="btn btn-sm" href="${esc(a.cart_url)}" target="_blank" rel="noopener">Al carrito</a>`
+        : "";
+      return `
+        <article class="alert-row ${a.acknowledged ? "acked" : ""}">
+          ${imgHtml}
+          <div class="alert-body">
+            <span class="alert-kicker ${kickerClass}">${esc(label)}${esc(diagPart)}${esc(scoreText)}</span>
+            <a class="alert-title" href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.title)}</a>
+            <div class="alert-meta">En ${esc(a.store_name)}${esc(sellerPart)}, ${fmtRelative(a.created_at)}</div>
+            ${quantLine ? `<div class="alert-meta text-green">${esc(quantLine)}</div>` : ""}
+            ${csiText ? `<span class="csi-text">${esc(csiText)}</span>` : ""}
+            <div class="alert-meta">${esc(a.reason)}</div>
+          </div>
+          <div class="alert-right">
+            <div class="price-block">
+              <div class="price-now">${fmtARS(a.price)}</div>
+              <span class="price-usd">${fmtUSD(a.price)}</span>
+              <div class="price-ref">${fmtARS(a.reference_price)}</div>
+              <div class="drop-value">-${Number(a.drop_pct).toFixed(1)}%</div>
+            </div>
+            <div class="row-actions">
+              <a class="btn btn-primary btn-sm" href="${esc(a.url)}" target="_blank" rel="noopener">Abrir</a>
+              ${cartBtn}
+              <button class="btn btn-sm" data-compare="${esc(a.product_key)}">Comparar</button>
+              ${a.acknowledged ? "" : `<button class="btn btn-sm" data-ack="${a.id}">Vista</button>`}
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+
+  box.querySelectorAll("[data-ack]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api(`/api/alerts/${btn.dataset.ack}/ack`, { method: "POST" });
+      loadAlerts();
+      loadStatus();
+    });
+  });
+
+  box.querySelectorAll("[data-compare]").forEach((btn) => {
+    btn.addEventListener("click", () => openProductModal(btn.dataset.compare));
+  });
+}
+
+// ---------- Opportunities Radar ----------
+async function loadOpportunities() {
+  const qs = new URLSearchParams({
+    min_savings: document.getElementById("oppMinSavings").value,
+    min_csi: document.getElementById("oppMinCsi").value,
+    store_id: document.getElementById("oppStore").value,
+    limit: "60",
+  });
+  const data = await api(`/api/opportunities?${qs}`);
+  const deals = data.market_deals || [];
+  const atls = data.all_time_lows || [];
+
+  document.getElementById("statOpps").textContent = String(deals.length);
+  document.getElementById("tabOppsCount").textContent = String(deals.length);
+
+  const dealsBody = document.getElementById("oppDealsBody");
+  if (!deals.length) {
+    dealsBody.innerHTML = `<tr><td colspan="6" class="empty-state">No hay oportunidades debajo del consenso con este filtro por ahora. Probá bajando el mínimo de ahorro o cuotas.</td></tr>`;
+  } else {
+    dealsBody.innerHTML = deals
+      .map((d) => {
+        const img = d.image_url ? `<img class="thumb-sm" src="${esc(d.image_url)}" alt="" loading="lazy">` : "";
+        const csi = fmtCSI(d.max_csi, d.csi_value);
+        const seller = d.seller_name && d.seller_name.toLowerCase() !== d.store_name.toLowerCase()
+          ? `${d.store_name}, ${d.seller_name}`
+          : d.store_name;
+        const cartBtn = d.cart_url
+          ? `<a class="btn btn-sm" href="${esc(d.cart_url)}" target="_blank" rel="noopener">Al carrito</a>`
+          : "";
+        return `
+          <tr>
+            <td>
+              <div class="prod-cell">
+                ${img}
+                <div>
+                  <a class="prod-title" href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.title)}</a>
+                  <span class="prod-sub">Comparado contra ${d.peer_count} tiendas</span>
+                </div>
+              </div>
+            </td>
+            <td>
+              <span class="muted">${esc(seller)}</span>
+              ${csi ? `<span class="csi-text">${esc(csi)}</span>` : ""}
+            </td>
+            <td class="num">
+              <strong>${fmtARS(d.current_price)}</strong>
+              <span class="price-usd">${fmtUSD(d.current_price)}</span>
+            </td>
+            <td class="num muted">${fmtARS(d.market_median)}</td>
+            <td class="num">
+              <span class="text-green">-${Number(d.savings_pct).toFixed(1)}%</span>
+              <span class="price-usd">ahorro ${fmtARS(d.savings_ars)}</span>
+            </td>
+            <td class="actions-col">
+              <button class="btn btn-sm" data-compare="${esc(d.product_key)}">Comparar</button>
+              ${cartBtn}
+              <a class="btn btn-primary btn-sm" href="${esc(d.url)}" target="_blank" rel="noopener">Abrir</a>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  const atlBody = document.getElementById("oppAtlBody");
+  if (!atls.length) {
+    atlBody.innerHTML = `<tr><td colspan="6" class="empty-state">Los mínimos históricos se van completando a medida que el monitor acumula 3 o más ciclos de historial sobre cada producto.</td></tr>`;
+  } else {
+    atlBody.innerHTML = atls
+      .map((p) => {
+        const img = p.image_url ? `<img class="thumb-sm" src="${esc(p.image_url)}" alt="" loading="lazy">` : "";
+        const csi = fmtCSI(p.max_csi, p.csi_value);
+        return `
+          <tr>
+            <td>
+              <div class="prod-cell">
+                ${img}
+                <div>
+                  <a class="prod-title" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>
+                  <span class="prod-sub">${p.observations} mediciones registradas</span>
+                </div>
+              </div>
+            </td>
+            <td>
+              <span class="muted">${esc(p.store_name)}</span>
+              ${csi ? `<span class="csi-text">${esc(csi)}</span>` : ""}
+            </td>
+            <td class="num">
+              <strong>${fmtARS(p.current_price)}</strong>
+              <span class="price-usd">${fmtUSD(p.current_price)}</span>
+            </td>
+            <td class="num muted">${fmtARS(p.median_price)}</td>
+            <td class="num"><span class="text-green">-${Number(p.drop_from_median_pct).toFixed(1)}%</span></td>
+            <td class="actions-col">
+              <button class="btn btn-sm" data-compare="${esc(p.product_key)}">Comparar</button>
+              <a class="btn btn-sm" href="${esc(p.url)}" target="_blank" rel="noopener">Abrir</a>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  document.querySelectorAll("#panel-opportunities [data-compare]").forEach((btn) => {
+    btn.addEventListener("click", () => openProductModal(btn.dataset.compare));
+  });
+}
+
+// ---------- Live Changes Radar ----------
+async function loadChanges() {
+  const qs = new URLSearchParams({
+    direction: document.getElementById("chgDirection").value,
+    min_pct: document.getElementById("chgMinPct").value,
+    store_id: document.getElementById("chgStore").value,
+    limit: "100",
+  });
+  const data = await api(`/api/changes?${qs}`);
+  const tbody = document.getElementById("changesBody");
+
+  if (!data.items.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">Todavía no se registraron movimientos de precio con este filtro. En cuanto alguna tienda modifique un precio entre ciclos, aparecerá acá en vivo.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = data.items
+    .map((c) => {
+      const isDrop = Number(c.change_pct) < 0;
+      const pctCls = isDrop ? "text-green" : "text-red";
+      const sign = isDrop ? "" : "+";
+      const img = c.image_url ? `<img class="thumb-sm" src="${esc(c.image_url)}" alt="" loading="lazy">` : "";
+      const seller = c.seller_name && c.seller_name.toLowerCase() !== c.store_name.toLowerCase()
+        ? `${c.store_name}, ${c.seller_name}`
+        : c.store_name;
+      return `
+        <tr>
+          <td>
+            <div class="prod-cell">
+              ${img}
+              <a class="prod-title" href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.title)}</a>
+            </div>
+          </td>
+          <td class="muted">${esc(seller)}, ${fmtRelative(c.recorded_at)}</td>
+          <td class="num muted">${fmtARS(c.old_price)}</td>
+          <td class="num"><strong>${fmtARS(c.new_price)}</strong><span class="price-usd">${fmtUSD(c.new_price)}</span></td>
+          <td class="num"><span class="${pctCls}">${sign}${Number(c.change_pct).toFixed(1)}%</span></td>
+          <td class="actions-col">
+            <button class="btn btn-sm" data-compare="${esc(c.product_key)}">Comparar</button>
+            <a class="btn btn-sm" href="${esc(c.url)}" target="_blank" rel="noopener">Abrir</a>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("[data-compare]").forEach((btn) => {
+    btn.addEventListener("click", () => openProductModal(btn.dataset.compare));
+  });
+}
+
+// ---------- Explorer ----------
+function buildExplorerQuery() {
+  return new URLSearchParams({
+    search: document.getElementById("expSearch").value.trim(),
+    store_id: document.getElementById("expStore").value,
+    category_group: state.categoryGroup,
+    min_csi: document.getElementById("expMinCsi").value,
+    min_discount: document.getElementById("expMinDiscount").value,
+    sort_by: document.getElementById("expSort").value,
+    only_in_stock: String(document.getElementById("expInStock").checked),
+    official_only: String(document.getElementById("expOfficialOnly").checked),
+    only_all_time_low: String(document.getElementById("expAtlOnly").checked),
+    limit: "120",
+  });
+}
+
+document.querySelectorAll("#categoryBar .cat-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.categoryGroup = btn.dataset.cat;
+    document.querySelectorAll("#categoryBar .cat-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    loadExplorer();
+  });
+});
+
+async function loadExplorer() {
+  const qs = buildExplorerQuery();
+  const data = await api(`/api/products?${qs}`);
+  document.getElementById("explorerMeta").textContent = `Mostrando ${data.items.length} de ${Number(data.total).toLocaleString("es-AR")} productos`;
+
+  const tbody = document.getElementById("explorerBody");
+  if (!data.items.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">No hay productos que coincidan con esos filtros.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = data.items
+    .map((p) => {
+      const refPrice = p.drop_from_median_pct > 0 ? p.median_price : p.list_price;
+      const pct = p.drop_from_median_pct > 0
+        ? `<span class="text-green">-${Number(p.drop_from_median_pct).toFixed(1)}% hist.</span>`
+        : p.list_discount_pct > 0
+          ? `<span class="text-green">-${Number(p.list_discount_pct).toFixed(1)}% lista</span>`
+          : `<span class="muted">Sin baja</span>`;
+      const img = p.image_url
+        ? `<img class="thumb-sm" src="${esc(p.image_url)}" alt="" loading="lazy">`
+        : "";
+      const sellerInfo = p.seller_name && p.seller_name.toLowerCase() !== p.store_name.toLowerCase()
+        ? `${p.store_name}, ${p.seller_name}`
+        : p.store_name;
+      const csiText = fmtCSI(p.max_csi, p.csi_value, p.effective_price, p.current_price);
+      const catText = [p.brand, p.category].filter(Boolean).join(", ");
+      const atlTag = p.is_all_time_low ? `<span class="atl-note">Mínimo histórico</span>` : "";
+      return `
+        <tr>
+          <td>
+            <div class="prod-cell">
+              ${img}
+              <div>
+                ${atlTag}
+                <a class="prod-title" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>
+                <span class="prod-sub">${esc(catText)}</span>
+              </div>
+            </div>
+          </td>
+          <td>
+            <span class="muted">${esc(sellerInfo)}</span>
+            ${csiText ? `<span class="csi-text">${esc(csiText)}</span>` : ""}
+          </td>
+          <td class="num">
+            <strong>${fmtARS(p.current_price)}</strong>
+            <span class="price-usd">${fmtUSD(p.current_price)}</span>
+          </td>
+          <td class="num muted">${refPrice ? fmtARS(refPrice) : "-"}</td>
+          <td class="num">${pct}</td>
+          <td class="actions-col">
+            <button class="btn btn-sm" data-follow="${esc(p.product_key)}">Seguir</button>
+            <button class="btn btn-sm" data-compare="${esc(p.product_key)}">Comparar</button>
+            <a class="btn btn-sm" href="${esc(p.url)}" target="_blank" rel="noopener">Ver</a>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("[data-compare]").forEach((btn) => {
+    btn.addEventListener("click", () => openProductModal(btn.dataset.compare));
+  });
+
+  tbody.querySelectorAll("[data-follow]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/watch-rules/quick-follow", {
+          method: "POST",
+          body: JSON.stringify({ product_key: btn.dataset.follow, min_drop_pct: 15 }),
+        });
+        btn.textContent = "Siguiendo";
+        btn.disabled = true;
+        showCornerToast("Agregado a Seguimiento", `Te avisaremos si "${res.item.name}" baja 15% o más.`);
+      } catch (err) {
+        showCornerToast("No se pudo seguir", err.message, "", true);
+      }
+    });
+  });
+}
+
+document.getElementById("btnExportCsv").addEventListener("click", () => {
+  const qs = buildExplorerQuery();
+  window.location.href = `/api/export/products.csv?${qs}`;
+});
+
+// ---------- Watch Rules & Backup ----------
+async function loadWatchRules() {
+  const data = await api("/api/watch-rules");
+  const list = document.getElementById("rulesList");
+  if (!data.items.length) {
+    list.innerHTML = `<div class="empty-state">Todavía no creaste reglas. Usá una plantilla rápida arriba, agregá palabras clave o pegá una URL exacta para que te avise al instante cuando baje.</div>`;
+    return;
+  }
+  list.innerHTML = data.items
+    .map((r) => {
+      const targetPart = r.rule_type === "url"
+        ? `URL directa (${r.target_url.slice(0, 60)})`
+        : `Buscar "${r.keyword}"${r.exclude_keywords ? `, excluir "${r.exclude_keywords}"` : ""}`;
+      const priceParts = [];
+      if (r.max_price) priceParts.push(`máximo ${fmtARS(r.max_price)}`);
+      if (r.max_price_usd) priceParts.push(`máximo US$ ${Number(r.max_price_usd).toLocaleString("es-AR")} (autoajustable)`);
+      const pricePart = priceParts.length ? priceParts.join(" o ") : `caída mínima ${r.min_drop_pct}%`;
+      const storePart = r.store_id ? `en ${r.store_id}` : "en todas las tiendas";
+      return `
+        <div class="rule-item">
+          <div>
+            <div class="rule-name">${esc(r.name)}</div>
+            <div class="rule-desc">${esc(targetPart)}, ${esc(pricePart)}, ${esc(storePart)}</div>
+          </div>
+          <div class="row-actions">
+            <label class="checkbox-label">
+              <input type="checkbox" data-toggle-rule="${r.id}" ${r.enabled ? "checked" : ""}> Activa
+            </label>
+            <button class="btn btn-sm btn-danger" data-del-rule="${r.id}">Borrar</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  list.querySelectorAll("[data-toggle-rule]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      await api(`/api/watch-rules/${chk.dataset.toggleRule}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: chk.checked }),
+      });
+      loadStatus();
+    });
+  });
+
+  list.querySelectorAll("[data-del-rule]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api(`/api/watch-rules/${btn.dataset.delRule}`, { method: "DELETE" });
+      loadWatchRules();
+      loadStatus();
+    });
+  });
+}
+
+document.getElementById("btnExportRules").addEventListener("click", () => {
+  window.location.href = "/api/backup/rules.json";
+});
+
+document.getElementById("btnImportRules").addEventListener("click", () => {
+  document.getElementById("importRulesFile").click();
+});
+
+document.getElementById("importRulesFile").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const res = await api("/api/backup/rules.json", { method: "POST", body: JSON.stringify(parsed) });
+    loadWatchRules();
+    showCornerToast("Reglas importadas", `Se sumaron ${res.imported} reglas nuevas (total ${res.total}).`);
+  } catch (err) {
+    showCornerToast("Error al importar", err.message, "", true);
+  } finally {
+    e.target.value = "";
+  }
+});
+
+document.querySelectorAll("[data-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const preset = WATCH_PRESETS[btn.dataset.preset];
+    if (!preset) return;
+    document.getElementById("ruleType").value = "keyword";
+    document.getElementById("keywordFields").hidden = false;
+    document.getElementById("urlFields").hidden = true;
+    document.getElementById("ruleName").value = preset.name;
+    document.getElementById("ruleKeyword").value = preset.keyword;
+    document.getElementById("ruleExclude").value = preset.exclude;
+    document.getElementById("ruleMaxPrice").value = preset.max_price ?? "";
+    document.getElementById("ruleMaxPriceUsd").value = preset.max_price_usd ?? "";
+    document.getElementById("ruleMaxPriceUsd").focus();
+  });
+});
+
+document.getElementById("ruleType").addEventListener("change", (e) => {
+  const isUrl = e.target.value === "url";
+  document.getElementById("keywordFields").hidden = isUrl;
+  document.getElementById("urlFields").hidden = !isUrl;
+});
+
+document.getElementById("btnProbeUrl").addEventListener("click", async () => {
+  const url = document.getElementById("ruleUrl").value.trim();
+  const resEl = document.getElementById("probeResult");
+  if (!url) return;
+  resEl.className = "probe-result";
+  resEl.textContent = "Consultando URL...";
+  try {
+    const info = await api("/api/probe-url", { method: "POST", body: JSON.stringify({ url }) });
+    resEl.textContent = `Encontrado en ${info.store_name}: ${info.title} (${fmtARS(info.price)}, ${fmtUSD(info.price)}, ${info.in_stock ? "con stock" : "sin stock"})`;
+    const nameInput = document.getElementById("ruleName");
+    if (!nameInput.value.trim()) nameInput.value = info.title.slice(0, 80);
+  } catch (err) {
+    resEl.className = "probe-result error";
+    resEl.textContent = err.message;
+  }
+});
+
+document.getElementById("ruleForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const maxVal = document.getElementById("ruleMaxPrice").value;
+  const maxUsdVal = document.getElementById("ruleMaxPriceUsd").value;
+  const payload = {
+    name: document.getElementById("ruleName").value.trim(),
+    rule_type: document.getElementById("ruleType").value,
+    keyword: document.getElementById("ruleKeyword").value.trim(),
+    exclude_keywords: document.getElementById("ruleExclude").value.trim(),
+    target_url: document.getElementById("ruleUrl").value.trim(),
+    store_id: document.getElementById("ruleStore").value,
+    max_price: maxVal ? Number(maxVal) : null,
+    max_price_usd: maxUsdVal ? Number(maxUsdVal) : null,
+    min_drop_pct: Number(document.getElementById("ruleMinDrop").value || 25),
+    enabled: true,
+  };
+  try {
+    await api("/api/watch-rules", { method: "POST", body: JSON.stringify(payload) });
+    e.target.reset();
+    document.getElementById("probeResult").textContent = "";
+    document.getElementById("keywordFields").hidden = false;
+    document.getElementById("urlFields").hidden = true;
+    loadWatchRules();
+    loadStatus();
+    showCornerToast("Regla guardada", "Se evaluará en el próximo escaneo.");
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+async function loadSniperRadar() {
+  const tbody = document.getElementById("sniperBenchmarksBody");
+  if (!tbody) return;
+  try {
+    const data = await api("/api/sniper-radar");
+    const list = data.benchmarks || [];
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">Calculando segmentos...</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list
+      .map(
+        (b) => `
+          <tr>
+            <td><strong>${esc(b.tier)}</strong></td>
+            <td class="num muted">${Number(b.count).toLocaleString("es-AR")}</td>
+            <td class="num">${fmtARS(b.p10_price)}<span class="price-usd">${fmtUSD(b.p10_price)}</span></td>
+            <td class="num muted">${fmtARS(b.median_price)}</td>
+            <td class="num"><span class="text-green">&lt;= ${fmtARS(b.tripwire_price)}</span><span class="price-usd">${fmtUSD(b.tripwire_price)}</span></td>
+          </tr>
+        `
+      )
+      .join("");
+  } catch (_) {}
+}
+
+// ---------- Settings ----------
+async function loadSettings() {
+  const { settings: s } = await api("/api/settings");
+  state.settings = s;
+  document.getElementById("setPostalCode").value = s.postal_code || "1425";
+  document.getElementById("setInterval").value = s.scan_interval_minutes;
+  document.getElementById("setFastLaneSec").value = s.fast_lane_seconds ?? 60;
+  document.getElementById("setCsiRate").value = s.csi_monthly_rate_pct ?? 2.5;
+  document.getElementById("setUsdSource").value = s.usd_rate_source || "bolsa";
+  document.getElementById("setMinRefPrice").value = s.min_reference_price_ars ?? 200000;
+  document.getElementById("setHistDrop").value = s.historical_drop_pct;
+  document.getElementById("setBugDrop").value = s.bug_drop_pct;
+  document.getElementById("setMarketOutlierPct").value = s.market_outlier_pct ?? 55;
+  document.getElementById("setListDisc").value = s.list_discount_pct;
+  document.getElementById("setMinListPrice").value = s.list_discount_min_list_price;
+  document.getElementById("setCooldown").value = s.alert_cooldown_hours;
+  document.getElementById("setFastLaneEnabled").checked = s.fast_lane_enabled !== false;
+  document.getElementById("setTurboHours").checked = s.turbo_hours_enabled !== false;
+  document.getElementById("setVerifyDelivery").checked = s.verify_delivery_before_alert !== false;
+  document.getElementById("setMarketOutlierEnabled").checked = s.market_outlier_enabled !== false;
+  document.getElementById("setSpecOutlierEnabled").checked = s.spec_outlier_enabled !== false;
+  document.getElementById("setListDiscEnabled").checked = !!s.list_discount_enabled;
+  document.getElementById("setDigitErrorEnabled").checked = !!s.digit_error_enabled;
+  document.getElementById("setOfficialOnly").checked = !!s.list_discount_official_only;
+  document.getElementById("setExcludeAcc").checked = !!s.exclude_accessories;
+  document.getElementById("setWinToast").checked = !!s.windows_toast_enabled;
+  document.getElementById("setWinSound").checked = !!s.windows_sound_enabled;
+  document.getElementById("setAutoOpen").checked = !!s.auto_open_critical_url;
+  document.getElementById("setTgEnabled").checked = !!s.telegram_enabled;
+  document.getElementById("setTgCommands").checked = s.telegram_bot_commands !== false;
+  document.getElementById("setTgToken").value = s.telegram_bot_token || "";
+  document.getElementById("setTgChat").value = s.telegram_chat_id || "";
+  document.getElementById("setDiscordEnabled").checked = !!s.discord_enabled;
+  document.getElementById("setDiscordUrl").value = s.discord_webhook_url || "";
+  document.getElementById("setMlToken").value = s.ml_access_token || "";
+  document.getElementById("setMlRefresh").value = s.ml_refresh_token || "";
+  document.getElementById("setMlClientId").value = s.ml_client_id || "";
+  document.getElementById("setMlClientSecret").value = s.ml_client_secret || "";
+  document.getElementById("setMlRedirectUri").value = s.ml_redirect_uri || "https://localhost:8765/ml-callback";
+  document.getElementById("setMlUsePkce").checked = s.ml_use_pkce !== false;
+}
+
+document.getElementById("settingsForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = {
+    postal_code: document.getElementById("setPostalCode").value.trim(),
+    scan_interval_minutes: Number(document.getElementById("setInterval").value || 5),
+    fast_lane_seconds: Number(document.getElementById("setFastLaneSec").value || 60),
+    fast_lane_enabled: document.getElementById("setFastLaneEnabled").checked,
+    turbo_hours_enabled: document.getElementById("setTurboHours").checked,
+    csi_monthly_rate_pct: Number(document.getElementById("setCsiRate").value || 2.5),
+    verify_delivery_before_alert: document.getElementById("setVerifyDelivery").checked,
+    usd_rate_source: document.getElementById("setUsdSource").value,
+    min_reference_price_ars: Number(document.getElementById("setMinRefPrice").value || 200000),
+    historical_drop_pct: Number(document.getElementById("setHistDrop").value || 55),
+    bug_drop_pct: Number(document.getElementById("setBugDrop").value || 65),
+    market_outlier_pct: Number(document.getElementById("setMarketOutlierPct").value || 55),
+    list_discount_enabled: document.getElementById("setListDiscEnabled").checked,
+    list_discount_pct: Number(document.getElementById("setListDisc").value || 80),
+    list_discount_min_list_price: Number(document.getElementById("setMinListPrice").value || 50000),
+    alert_cooldown_hours: Number(document.getElementById("setCooldown").value || 6),
+    market_outlier_enabled: document.getElementById("setMarketOutlierEnabled").checked,
+    spec_outlier_enabled: document.getElementById("setSpecOutlierEnabled").checked,
+    digit_error_enabled: document.getElementById("setDigitErrorEnabled").checked,
+    list_discount_official_only: document.getElementById("setOfficialOnly").checked,
+    exclude_accessories: document.getElementById("setExcludeAcc").checked,
+    windows_toast_enabled: document.getElementById("setWinToast").checked,
+    windows_sound_enabled: document.getElementById("setWinSound").checked,
+    auto_open_critical_url: document.getElementById("setAutoOpen").checked,
+    telegram_enabled: document.getElementById("setTgEnabled").checked,
+    telegram_bot_commands: document.getElementById("setTgCommands").checked,
+    telegram_bot_token: document.getElementById("setTgToken").value.trim(),
+    telegram_chat_id: document.getElementById("setTgChat").value.trim(),
+    discord_enabled: document.getElementById("setDiscordEnabled").checked,
+    discord_webhook_url: document.getElementById("setDiscordUrl").value.trim(),
+    ml_access_token: document.getElementById("setMlToken").value.trim(),
+    ml_refresh_token: document.getElementById("setMlRefresh").value.trim(),
+    ml_client_id: document.getElementById("setMlClientId").value.trim(),
+    ml_client_secret: document.getElementById("setMlClientSecret").value.trim(),
+    ml_redirect_uri: document.getElementById("setMlRedirectUri").value.trim(),
+    ml_use_pkce: document.getElementById("setMlUsePkce").checked,
+  };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+  await loadStatus();
+  const note = document.getElementById("settingsSavedNote");
+  note.textContent = "Configuración guardada";
+  setTimeout(() => (note.textContent = ""), 3500);
+});
+
+document.getElementById("btnTestNotif").addEventListener("click", async () => {
+  const out = document.getElementById("testNotifResult");
+  out.textContent = "Enviando...";
+  try {
+    const res = await api("/api/test-notification", { method: "POST" });
+    const summary = Object.entries(res.results || {})
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(", ");
+    out.textContent = summary || "Enviada";
+  } catch (err) {
+    out.textContent = err.message;
+  }
+});
+
+document.getElementById("btnSimBug").addEventListener("click", async () => {
+  const out = document.getElementById("testNotifResult");
+  out.textContent = "Simulando error ÷10...";
+  try {
+    const res = await api("/api/simulate-bug", { method: "POST" });
+    const summary = Object.entries(res.results || {})
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(", ");
+    out.textContent = `Simulación enviada (${summary || "ok"})`;
+  } catch (err) {
+    out.textContent = err.message;
+  }
+});
+
+function formatMlDiag(diag) {
+  if (!diag) return "";
+  const parts = [];
+  if (diag.users_me?.ok) parts.push(`Usuario OK (${diag.users_me.nickname || diag.users_me.user_id})`);
+  else if (diag.users_me) parts.push(`Usuario HTTP ${diag.users_me.status}`);
+  if (diag.site_search?.ok) parts.push(`Búsqueda /search OK`);
+  else if (diag.site_search) parts.push(`/search HTTP ${diag.site_search.status}`);
+  if (diag.highlights?.ok) parts.push(`Highlights OK (${diag.highlights.count})`);
+  else if (diag.highlights) parts.push(`/highlights HTTP ${diag.highlights.status}`);
+  if (diag.catalog_products?.ok) parts.push(`Catálogo OK`);
+  return parts.join(", ");
+}
+
+document.getElementById("btnMlStartAuth").addEventListener("click", async () => {
+  const st = document.getElementById("mlOauthStatus");
+  const cid = document.getElementById("setMlClientId").value.trim();
+  const csec = document.getElementById("setMlClientSecret").value.trim();
+  const ruri = document.getElementById("setMlRedirectUri").value.trim();
+  const pkce = document.getElementById("setMlUsePkce").checked;
+  if (!cid || !ruri) {
+    st.className = "probe-result error";
+    st.textContent = "Completá Client ID y Redirect URI primero.";
+    return;
+  }
+  st.className = "probe-result";
+  st.textContent = "Generando enlace seguro OAuth...";
+  try {
+    const res = await api("/api/ml/oauth/start", {
+      method: "POST",
+      body: JSON.stringify({ client_id: cid, client_secret: csec, redirect_uri: ruri, use_pkce: pkce }),
+    });
+    window.open(res.auth_url, "_blank", "noopener");
+    st.textContent = "Se abrió Mercado Libre. Aceptá los permisos, copiá la URL completa a la que te redirige (con ?code=TG-...) aunque la página muestre error de conexión, pegala en el Paso 2 y tocá Canjear.";
+  } catch (err) {
+    st.className = "probe-result error";
+    st.textContent = err.message;
+  }
+});
+
+document.getElementById("btnMlExchange").addEventListener("click", async () => {
+  const st = document.getElementById("mlOauthStatus");
+  const codeOrUrl = document.getElementById("mlAuthCodeInput").value.trim();
+  const cid = document.getElementById("setMlClientId").value.trim();
+  const csec = document.getElementById("setMlClientSecret").value.trim();
+  const ruri = document.getElementById("setMlRedirectUri").value.trim();
+  const pkce = document.getElementById("setMlUsePkce").checked;
+  if (!codeOrUrl) {
+    st.className = "probe-result error";
+    st.textContent = "Pegá primero la URL de retorno o el código TG-... en el Paso 2.";
+    return;
+  }
+  st.className = "probe-result";
+  st.textContent = "Canjeando código con Mercado Libre y probando endpoints...";
+  try {
+    const res = await api("/api/ml/oauth/exchange", {
+      method: "POST",
+      body: JSON.stringify({ code_or_url: codeOrUrl, client_id: cid, client_secret: csec, redirect_uri: ruri, use_pkce: pkce }),
+    });
+    document.getElementById("mlAuthCodeInput").value = "";
+    await loadSettings();
+    await loadStatus();
+    st.className = "probe-result";
+    st.textContent = `Conectado y activado (${res.has_refresh_token ? "con renovación automática" : "sin refresh token"}). Diagnóstico: ${formatMlDiag(res.diagnostics)}`;
+  } catch (err) {
+    st.className = "probe-result error";
+    st.textContent = err.message;
+  }
+});
+
+document.getElementById("btnMlTestToken").addEventListener("click", async () => {
+  const st = document.getElementById("mlOauthStatus");
+  st.className = "probe-result";
+  st.textContent = "Probando token contra Mercado Libre...";
+  try {
+    const res = await api("/api/ml/oauth/test", { method: "POST" });
+    st.textContent = `Resultado: ${formatMlDiag(res.diagnostics)}`;
+  } catch (err) {
+    st.className = "probe-result error";
+    st.textContent = err.message;
+  }
+});
+
+document.getElementById("profileSelect").addEventListener("change", async (e) => {
+  const pid = e.target.value;
+  try {
+    await api(`/api/profiles/${encodeURIComponent(pid)}`, { method: "POST" });
+    showCornerToast("Perfil aplicado", e.target.options[e.target.selectedIndex].textContent);
+    if (state.tab === "settings") loadSettings();
+  } catch (err) {
+    showCornerToast("Error al cambiar perfil", err.message, "", true);
+  }
+});
+
+// ---------- Product Detail, History & Cross-Store Comparator Modal ----------
+async function openProductModal(productKey) {
+  document.getElementById("historyModal").hidden = false;
+  document.getElementById("modalTitle").textContent = "Cargando...";
+  const delEl = document.getElementById("modalDelivery");
+  delEl.className = "modal-sub";
+  delEl.textContent = "Verificando disponibilidad real para tu Código Postal...";
+  document.getElementById("modalCompare").innerHTML = `<div class="muted">Buscando modelos equivalentes en las demás tiendas...</div>`;
+
+  const [histData, compData, delData] = await Promise.all([
+    api(`/api/products/${encodeURIComponent(productKey)}/history`),
+    api(`/api/products/${encodeURIComponent(productKey)}/compare`),
+    api(`/api/products/${encodeURIComponent(productKey)}/check-delivery`).catch(() => null),
+  ]);
+
+  if (delData && delData.supported && delData.message) {
+    delEl.textContent = delData.message;
+    delEl.className = "modal-sub " + (delData.deliverable ? "text-green" : "text-red");
+  } else {
+    delEl.textContent = "";
+  }
+
+  const p = histData.product;
+  const hist = histData.history || [];
+  const matches = compData.matches || [];
+  const csi = fmtCSI(p.max_csi, p.csi_value);
+
+  document.getElementById("modalTitle").textContent = p.title;
+  document.getElementById("modalSub").textContent =
+    `En ${p.store_name}, ${p.observations} registros observados` + (csi ? `, ${csi}` : "");
+  document.getElementById("modalLink").href = p.url;
+  document.getElementById("modalMlLink").href = mlSearchUrl(p.title);
+
+  const cartLink = document.getElementById("modalCartLink");
+  if (p.cart_url) {
+    cartLink.href = p.cart_url;
+    cartLink.hidden = false;
+  } else {
+    cartLink.hidden = true;
+  }
+
+  document.getElementById("modalStats").textContent =
+    `Actual ${fmtARS(p.current_price)} (${fmtUSD(p.current_price)}), mínimo ${fmtARS(p.min_price)}, mediana ${fmtARS(p.median_price)}, máximo ${fmtARS(p.max_price)}`;
+
+  const chartBox = document.getElementById("modalChart");
+  if (hist.length < 2) {
+    chartBox.innerHTML = `<div class="empty-state">Este producto tiene ${hist.length} registro hasta ahora. Cuando se acumulen más cambios de precio, acá verás la curva evolutiva.</div>`;
+  } else {
+    const w = 680;
+    const h = 165;
+    const pad = 26;
+    const prices = hist.map((x) => Number(x.price));
+    const minP = Math.min(...prices) * 0.95;
+    const maxP = Math.max(...prices) * 1.05 || 1;
+    const span = Math.max(1, maxP - minP);
+    const pts = hist.map((x, idx) => {
+      const cx = pad + (idx / Math.max(1, hist.length - 1)) * (w - pad * 2);
+      const cy = h - pad - ((Number(x.price) - minP) / span) * (h - pad * 2);
+      return [cx, cy, x];
+    });
+    const pathD = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const circles = pts
+      .map(([x, y, item]) => `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="#38bdf8"><title>${fmtARS(item.price)} (${new Date(item.recorded_at).toLocaleString("es-AR")})</title></circle>`)
+      .join("");
+    chartBox.innerHTML = `
+      <svg viewBox="0 0 ${w} ${h}" width="100%" height="165">
+        <line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="#252f3f" stroke-dasharray="3 3" />
+        <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="#252f3f" />
+        <path d="${pathD}" fill="none" stroke="#38bdf8" stroke-width="2.5" />
+        ${circles}
+        <text x="${pad}" y="16" fill="#93a1b5" font-size="11">${fmtARS(Math.max(...prices))}</text>
+        <text x="${pad}" y="${h - 6}" fill="#93a1b5" font-size="11">${fmtARS(Math.min(...prices))}</text>
+      </svg>
+    `;
+  }
+
+  const compBox = document.getElementById("modalCompare");
+  if (!matches.length) {
+    compBox.innerHTML = `<div class="muted">No se encontraron modelos equivalentes en las demás tiendas por ahora. Usá "Buscar en Mercado Libre" para referencia rápida.</div>`;
+  } else {
+    compBox.innerHTML = matches
+      .map((m) => {
+        const diff = Number(m.diff_pct);
+        const diffHtml = diff < 0
+          ? `<span class="text-green">${diff.toFixed(1)}% más barato</span>`
+          : diff > 0
+            ? `<span class="muted">+${diff.toFixed(1)}% más caro</span>`
+            : `<span class="muted">Igual precio</span>`;
+        const sellerTxt = m.seller_name && m.seller_name.toLowerCase() !== m.store_name.toLowerCase()
+          ? `${m.store_name}, ${m.seller_name}`
+          : m.store_name;
+        const csiRow = fmtCSI(m.max_csi, m.csi_value, m.effective_price, m.current_price);
+        return `
+          <div class="compare-row">
+            <div>
+              <a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(m.title)}</a>
+              <div class="prod-sub">${esc(sellerTxt)}</div>
+              ${csiRow ? `<span class="csi-text">${esc(csiRow)}</span>` : ""}
+            </div>
+            <div class="price-block">
+              <strong>${fmtARS(m.current_price)}</strong>
+              <span class="price-usd">${fmtUSD(m.current_price)}</span>
+            </div>
+            <div class="price-block">${diffHtml}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+}
+
+document.getElementById("modalClose").addEventListener("click", () => {
+  document.getElementById("historyModal").hidden = true;
+});
+document.getElementById("historyModal").addEventListener("click", (e) => {
+  if (e.target.id === "historyModal") e.target.hidden = true;
+});
+
+// ---------- Top Controls & Filter Listeners ----------
+document.getElementById("btnScanNow").addEventListener("click", async () => {
+  await api("/api/scan/now", { method: "POST", body: JSON.stringify({}) });
+});
+
+document.getElementById("btnPauseResume").addEventListener("click", async () => {
+  const endpoint = state.runtime.paused ? "/api/monitor/resume" : "/api/monitor/pause";
+  const res = await api(endpoint, { method: "POST" });
+  renderRuntime(res.runtime);
+});
+
+document.getElementById("btnSoundToggle").addEventListener("click", (e) => {
+  state.browserSound = !state.browserSound;
+  e.target.textContent = state.browserSound ? "Sonido activo" : "Sonido silenciado";
+});
+
+document.getElementById("btnAckAll").addEventListener("click", async () => {
+  await api("/api/alerts/ack-all", { method: "POST" });
+  loadAlerts();
+  loadStatus();
+});
+
+["alertTypeFilter", "alertStoreFilter", "alertSortFilter", "alertOnlyUnacked"].forEach((id) => {
+  document.getElementById(id).addEventListener("change", loadAlerts);
+});
+
+["oppMinSavings", "oppMinCsi", "oppStore"].forEach((id) => {
+  document.getElementById(id).addEventListener("change", loadOpportunities);
+});
+
+["chgDirection", "chgMinPct", "chgStore"].forEach((id) => {
+  document.getElementById(id).addEventListener("change", loadChanges);
+});
+
+["expStore", "expMinCsi", "expMinDiscount", "expSort", "expInStock", "expOfficialOnly", "expAtlOnly"].forEach((id) => {
+  document.getElementById(id).addEventListener("change", loadExplorer);
+});
+document.getElementById("expSearch").addEventListener("input", () => {
+  clearTimeout(state.explorerTimer);
+  state.explorerTimer = setTimeout(loadExplorer, 240);
+});
+
+// ---------- Live SSE Stream ----------
+function connectSSE() {
+  const es = new EventSource("/api/events");
+  es.addEventListener("status", (ev) => {
+    try {
+      renderRuntime(JSON.parse(ev.data));
+    } catch (_) {}
+  });
+  es.addEventListener("alert", (ev) => {
+    try {
+      const a = JSON.parse(ev.data);
+      const label = ALERT_LABELS[a.alert_type] || "Alerta de precio";
+      playBrowserChime(a.severity === "critical");
+      showCornerToast(
+        `${label} (-${Number(a.drop_pct).toFixed(0)}%) en ${a.store_name}`,
+        `${fmtARS(a.price)} (${fmtUSD(a.price)}), ${a.title}`,
+        a.url,
+        a.severity === "critical"
+      );
+      if (state.tab === "alerts") loadAlerts();
+      loadStatus();
+    } catch (_) {}
+  });
+  es.addEventListener("cycle_complete", () => {
+    loadStatus();
+    if (state.tab === "alerts") loadAlerts();
+    if (state.tab === "opportunities") loadOpportunities();
+    if (state.tab === "changes") loadChanges();
+    if (state.tab === "explorer") loadExplorer();
+  });
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectSSE, 4000);
+  };
+}
+
+// Initial boot
+(async () => {
+  await loadStatus();
+  await loadAlerts();
+  connectSSE();
+  setInterval(loadStatus, 30000);
+})();
