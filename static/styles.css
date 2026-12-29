@@ -249,6 +249,46 @@ a:hover {
   background: rgba(239, 68, 68, 0.14);
 }
 
+.btn-ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+}
+
+.section-head {
+  margin-bottom: 12px;
+}
+
+.section-head h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+.section-head p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.pager-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 13px;
+}
+
+.status-dot.offline {
+  background: #ef4444;
+  box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.18);
+}
+
 .btn-sm {
   padding: 5px 10px;
   font-size: 12px;

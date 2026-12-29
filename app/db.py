@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
-import statistics
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -17,19 +18,339 @@ def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_HISTORY_MIN_SEGMENT_SEC = 60.0
+_HISTORY_GAP_CAP_SEC = 1800.0  # Cap active segment at last_seen_at if monitor was stopped >30m
+
+_GROUP_KEYWORDS: dict[str, list[str]] = {
+    "tv": ["smart tv", "televisor", "oled", "qled", "nanocell"],
+    "phone": ["celular", "smartphone", "galaxy", "iphone", "moto ", "motorola", "redmi"],
+    "notebook": ["notebook", "macbook", "laptop"],
+    "gpu": ["rtx", "radeon", "geforce", "placa de video"],
+    "cpu": ["procesador", "ryzen", "core i5", "core i7", "core i9", "core ultra"],
+    "monitor": ["monitor"],
+    "console": ["playstation", "ps5", "nintendo switch", "xbox"],
+    "audio": ["auricular", "parlante", "soundbar", "buds", "airpods", "headset"],
+    "electro": ["heladera", "lavarropas", "aire acondicionado", "cafetera", "freidora", "microondas", "lavavajillas"],
+    "synth": [
+        "sintetizador", "sinte ", "synth", "eurorack", "semimodular", "semi-modular",
+        "sistemas modulares", "workstation", "vocoder",
+        "minilogue", "monologue", "microfreak", "minifreak", "minibrute", "polybrute",
+        "microkorg", "opsix", "wavestate", "modwave", "nts-1", "volca keys", "volca bass",
+        "volca fm", "td-3", "behringer crave", "behringer neutron", "deepmind",
+        "behringer model d", "moog model d", "behringer poly d", "behringer pro-1",
+        "pro-800", "prophet", "subsequent", "grandmother", "matriarch", "mother-32",
+        "hydrasynth", "digitone", "roland juno", "roland fantom", "xps-10", "xps-30",
+        "jd-xi", "reface", "modx", "montage", "nord lead", "nord stage", "nord electro",
+        "nord wave", "op-1",
+    ],
+    "drum_machine": [
+        "caja de ritmo", "maquina de ritmo", "máquina de ritmo", "drum machine", "groovebox",
+        "sampler", "secuenciador", "sequencer", "bateria electronica", "batería electrónica",
+        "tr-8s", "tr-6s", "tr-08", "tr-09", "mc-101", "mc-707", "sp-404", "sh-4d",
+        "volca drum", "volca beats", "volca sample", "volca kick", "electribe", "drumlogue",
+        "rd-6", "rd-8", "rd-9", "drumbrute", "digitakt", "syntakt", "octatrack", "analog rytm",
+        "mpc one", "mpc live", "mpc x", "mpc sample", "circuit rhythm", "circuit tracks",
+        "ep-133", "po-33", "maschine", "perkons", "dfam",
+    ],
+    "midi_studio": [
+        "controlador midi", "controladores midi", "teclado midi", "pad midi", "pads midi",
+        "interfaz midi", "controlador dj", "controladora dj", "controladores dj", "equipos de dj",
+        "mixer dj", "interfaz de audio", "placa de audio", "placas de audio", "monitor de estudio",
+        "monitores de estudio", "keystep", "beatstep", "minilab", "keylab", "launchkey",
+        "launchpad", "mpk mini", "apc mini", "ableton push", "scarlett", "universal audio volt",
+        "volt 276", "volt 476", "audient", "ssl 2", "minifuse", "rokit", "ddj-", "xdj-",
+        "traktor", "estudio de grabacion", "estudio de grabación", "producción electrónica",
+        "instrumentos midi",
+    ],
+    "pedal": [
+        "pedal", "pedalera", "multiefecto", "multi efecto", "stompbox", "overdrive",
+        "distorsion", "distorsión", "distortion", "fuzz", "chorus", "flanger", "phaser",
+        "tremolo", "vibrato", "octavador", "whammy", "wah", "cry baby", "crybaby",
+        "looper", "reverb", "delay", "booster", "cab sim", "noise gate",
+        "strymon", "bigsky", "bluesky", "timeline", "strymon mobius", "el capistan", "iridium",
+        "hx stomp", "helix", "pod go", "quad cortex", "ampero", "big muff", "carbon copy",
+        "tubescreamer", "hall of fame", "flashback", "ditto", "polytune", "sansamp",
+        "dd-8", "dd-3", "rv-6", "rc-5", "rc-1", "ds-1", "sd-1", "bd-2", "mt-2", "mg-30", "gp-200",
+    ],
+    "tools": [
+        "taladro", "atornillador", "amoladora", "sierra circular", "sierra caladora",
+        "ingletadora", "rotomartillo", "lijadora", "fresadora", "hidrolavadora",
+        "compresor", "soldadora", "motosierra", "electrosierra", "desmalezadora",
+        "llave de impacto", "minitorno", "dremel", "dewalt", "makita", "milwaukee", "bosch",
+    ],
+    "printer3d": [
+        "impresora 3d", "impresoras 3d", "bambu lab", "creality", "anycubic", "elegoo",
+        "flashforge", "prusa", "artillery", "hellbot", "mingda",
+    ],
+    "lego": ["lego", "playmobil", "funko", "coleccionable", "juego de mesa"],
+    "grill": [
+        "parrilla", "kamado", "fogonero", "duomo", "tromen", "horno a leña", "horno a lena",
+        "chulengo", "calefactor a leña", "calefactor a lena", "salamandra",
+    ],
+    "chair": [
+        "silla ergonomica", "silla ergonómica", "silla gamer", "sillon gerencial",
+        "sillón gerencial", "silla operativa", "erasmo", "standing desk", "escritorio elevable",
+    ],
+    "shoes": [
+        "zapatilla", "zapatillas", "botin", "botines", "air force", "air max",
+        "ultraboost", "pegasus", "nimbus", "kayano", "novablast", "superstar",
+    ],
+    "tire": [
+        "neumatico", "neumático", "neumaticos", "neumáticos", "cubierta",
+        "michelin", "bridgestone", "pirelli", "goodyear", "firestone", "hankook",
+    ],
+    "spirits": [
+        "whisky", "whiskey", "scotch", "bourbon", "single malt", "johnnie walker",
+        "chivas", "jack daniel", "jameson", "glenfiddich", "macallan", "malbec", "espumante",
+    ],
+    "watch": [
+        "smartwatch", "reloj", "g-shock", "g shock", "casio", "seiko", "tissot",
+        "citizen", "bulova", "hamilton", "garmin", "forerunner", "fenix", "instinct",
+        "amazfit", "apple watch", "galaxy watch", "huawei watch",
+    ],
+    "camera": [
+        "drone", "gopro", "insta360", "dji mini", "dji air", "osmo pocket", "osmo action",
+        "canon eos", "sony alpha", "nikon z", "camara mirrorless", "cámara fotográfica",
+        "lente sony", "proyector", "flash godox", "panel led", "ulanzi",
+    ],
+    "coffee": [
+        "cafetera", "nespresso", "dolce gusto", "delonghi", "prima latte",
+        "kitchenaid", "batidora planetaria", "aspiradora robot", "roborock", "roomba",
+    ],
+    "outdoor": [
+        "bicicleta", "monopatin electrico", "monopatín eléctrico", "scooter", "ninebot",
+        "segway", "termo stanley", "quencher", "conservadora", "camping", "carpa",
+    ],
+}
+
+# Pre-ordered lookup for fast materialized category_group classification
+_GROUP_ORDER: tuple[str, ...] = (
+    "drum_machine", "synth", "midi_studio", "pedal", "printer3d", "lego", "grill",
+    "chair", "tools", "tire", "spirits", "watch", "camera", "shoes", "coffee",
+    "outdoor", "console", "gpu", "cpu", "notebook", "phone", "tablet", "tv",
+    "monitor", "audio", "electro",
+)
+
+
+def classify_category_group(title: str, category: str = "") -> str:
+    tl = (title or "").lower()
+    cl = (category or "").lower()
+    for grp in _GROUP_ORDER:
+        kws = _GROUP_KEYWORDS.get(grp)
+        if not kws:
+            continue
+        if grp in ("synth", "drum_machine", "midi_studio", "pedal"):
+            if not any(kw in tl or kw in cl for kw in kws):
+                continue
+        else:
+            if not any(kw in tl for kw in kws):
+                continue
+        if grp == "monitor" and ("estudio" in tl or "estudio" in cl):
+            continue
+        if grp == "pedal" and (
+            any(bad in tl for bad in ("bombo", "sustain", "hi-hat", "hi hat", "peach fuzz", "celular", "smartphone", "cooler", "piano de mueble", "piano digital", "c/pedales"))
+            or ("volante" in tl and "strymon" not in tl)
+        ):
+            continue
+        if grp == "synth" and any(bad in tl for bad in ("software", "funda", "soporte", "fuente", "mouse", "mini pc", "nvidia")):
+            continue
+        if grp == "drum_machine" and any(bad in tl for bad in ("juego musical", "juguete")):
+            continue
+        if grp == "midi_studio" and any(bad in tl for bad in ("estabilizador", "fuente 650w", "80 plus")):
+            continue
+        return grp
+    return ""
+
+
+def _parse_iso_ts(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def compute_weighted_median(weighted_prices: list[tuple[float, float]]) -> float | None:
+    """Compute time-weighted median from (price, duration_seconds) pairs."""
+    valid: list[tuple[float, float]] = []
+    for p, w in weighted_prices:
+        fp = float(p)
+        fw = float(w)
+        if math.isfinite(fp) and math.isfinite(fw) and fp > 0 and fw > 0:
+            valid.append((fp, fw))
+    if not valid:
+        return None
+    valid.sort(key=lambda item: item[0])
+    total_w = sum(w for _, w in valid)
+    half = total_w * 0.5
+    cum = 0.0
+    for idx, (price, weight) in enumerate(valid):
+        cum += weight
+        if math.isclose(cum, half, rel_tol=1e-9, abs_tol=1e-9):
+            if idx + 1 < len(valid):
+                return (price + valid[idx + 1][0]) / 2.0
+            return price
+        if cum > half:
+            return price
+    return valid[-1][0]
+
+
+def compute_history_stats(
+    rows_asc: list[dict[str, Any]],
+    *,
+    now_iso: str,
+    last_seen_iso: str | None = None,
+    prev_in_stock: bool = True,
+) -> dict[str, Any]:
+    """Compute duration-weighted in-stock price statistics from chronological price_history rows."""
+    now_ts = _parse_iso_ts(now_iso) or datetime.now(timezone.utc).timestamp()
+    last_seen_ts = _parse_iso_ts(last_seen_iso)
+
+    if not prev_in_stock and last_seen_ts is not None:
+        active_end_ts = min(now_ts, last_seen_ts)
+    elif last_seen_ts is not None and (now_ts - last_seen_ts) > _HISTORY_GAP_CAP_SEC:
+        active_end_ts = last_seen_ts
+    else:
+        active_end_ts = now_ts
+
+    weighted_in_stock: list[tuple[float, float]] = []
+    last_in_stock_duration = 0.0
+    total_in_stock_sec = 0.0
+
+    n = len(rows_asc)
+    for i, row in enumerate(rows_asc):
+        price = float(row.get("price") or 0.0)
+        in_stock = bool(row.get("in_stock", 0))
+        if not in_stock or not math.isfinite(price) or price <= 0:
+            continue
+
+        stored_dur = row.get("duration_sec")
+        is_last = i == n - 1
+
+        if not is_last and stored_dur is not None and float(stored_dur) > 0:
+            dur = max(_HISTORY_MIN_SEGMENT_SEC, float(stored_dur))
+        elif is_last and stored_dur is not None and float(stored_dur) >= 0:
+            # Incremental gap-safe duration: on >2h sleep gaps add 0.0 (never inflate brief spikes)
+            extra = 0.0
+            if prev_in_stock and last_seen_ts is not None:
+                gap = max(0.0, now_ts - last_seen_ts)
+                extra = gap if gap <= _HISTORY_GAP_CAP_SEC else 0.0
+            dur = max(_HISTORY_MIN_SEGMENT_SEC, float(stored_dur) + extra)
+        else:
+            start_ts = _parse_iso_ts(row.get("recorded_at"))
+            if start_ts is None:
+                dur = _HISTORY_MIN_SEGMENT_SEC
+            elif not is_last:
+                next_ts = _parse_iso_ts(rows_asc[i + 1].get("recorded_at"))
+                if next_ts is not None and next_ts >= start_ts:
+                    dur = max(_HISTORY_MIN_SEGMENT_SEC, next_ts - start_ts)
+                else:
+                    dur = _HISTORY_MIN_SEGMENT_SEC
+            else:
+                end_ts = max(start_ts, active_end_ts)
+                dur = max(_HISTORY_MIN_SEGMENT_SEC, end_ts - start_ts)
+
+        weighted_in_stock.append((price, dur))
+        total_in_stock_sec += dur
+        if is_last:
+            last_in_stock_duration = dur
+
+    return {
+        "median_price": compute_weighted_median(weighted_in_stock),
+        "weighted_in_stock": weighted_in_stock,
+        "total_in_stock_sec": total_in_stock_sec,
+        "last_in_stock_duration": last_in_stock_duration,
+    }
+
+
+def _coerce_setting_value(key: str, val: Any, default_val: Any) -> Any:
+    if key == "enabled_stores":
+        return {str(k): bool(v) for k, v in val.items()} if isinstance(val, dict) else None
+    if isinstance(default_val, bool):
+        return bool(val) if isinstance(val, (bool, int)) else None
+    if isinstance(default_val, int):
+        try:
+            iv = int(val)
+            return iv if not isinstance(val, bool) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(default_val, float):
+        try:
+            fv = float(val)
+            return fv if (not isinstance(val, bool) and math.isfinite(fv)) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(default_val, str):
+        return str(val) if val is not None else None
+    return val
+
+
 class Database:
     def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = Path(db_path)
+        self._is_memory = str(db_path) == ":memory:"
+        if not self._is_memory:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._read_local = threading.local()
+        self._read_conns: set[sqlite3.Connection] = set()
+        self._read_conns_lock = threading.Lock()
+        self._settings_cache: dict[str, Any] | None = None
+        self._stats_cache: tuple[float, dict[str, Any]] | None = None
+
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA busy_timeout=15000;")
+            self._conn.execute("PRAGMA cache_size=-32000;")
+            self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._init_schema()
             self._run_migrations()
+
+    def _get_read_conn(self) -> tuple[sqlite3.Connection, bool]:
+        """Return (conn, needs_write_lock) — thread-local read-only WAL connection for real files."""
+        if self._is_memory or not self.db_path.exists():
+            return self._conn, True
+        conn = getattr(self._read_local, "conn", None)
+        if conn is not None:
+            return conn, False
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("PRAGMA cache_size=-16000;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        self._read_local.conn = conn
+        with self._read_conns_lock:
+            self._read_conns.add(conn)
+        return conn, False
+
+    def close(self) -> None:
+        with self._read_conns_lock:
+            for rconn in list(self._read_conns):
+                try:
+                    rconn.close()
+                except Exception:
+                    pass
+            self._read_conns.clear()
+        with self._lock:
+            if not self._is_memory:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception:
+                    pass
+            try:
+                self._conn.close()
+            except Exception:
+                pass
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -59,7 +380,17 @@ class Database:
                 observations INTEGER DEFAULT 1,
                 first_seen_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL,
-                last_price_change_at TEXT NOT NULL
+                last_price_change_at TEXT NOT NULL,
+                sku_id TEXT DEFAULT '',
+                seller_id TEXT DEFAULT '',
+                max_csi INTEGER DEFAULT 0,
+                csi_value REAL DEFAULT 0,
+                cart_url TEXT DEFAULT '',
+                is_all_time_low INTEGER DEFAULT 0,
+                effective_price REAL DEFAULT 0,
+                ean TEXT DEFAULT '',
+                currency TEXT DEFAULT 'ARS',
+                category_group TEXT DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS idx_products_store ON products(store_id);
@@ -73,10 +404,9 @@ class Database:
                 price REAL NOT NULL,
                 list_price REAL,
                 in_stock INTEGER NOT NULL,
-                recorded_at TEXT NOT NULL
+                recorded_at TEXT NOT NULL,
+                duration_sec REAL
             );
-
-            CREATE INDEX IF NOT EXISTS idx_history_key_time ON price_history(product_key, recorded_at DESC);
 
             CREATE TABLE IF NOT EXISTS price_changes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,7 +423,6 @@ class Database:
                 recorded_at TEXT NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_changes_recorded ON price_changes(id DESC);
             CREATE INDEX IF NOT EXISTS idx_changes_pct ON price_changes(change_pct ASC);
 
             CREATE TABLE IF NOT EXISTS alerts (
@@ -116,7 +445,14 @@ class Database:
                 stock_qty INTEGER,
                 rule_id INTEGER,
                 acknowledged INTEGER DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                max_csi INTEGER DEFAULT 0,
+                csi_value REAL DEFAULT 0,
+                cart_url TEXT DEFAULT '',
+                error_tag TEXT DEFAULT '',
+                liquidity TEXT DEFAULT 'media',
+                fulfillment_tier TEXT DEFAULT 'media',
+                margin_ars REAL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC);
@@ -131,6 +467,7 @@ class Database:
                 target_url TEXT DEFAULT '',
                 store_id TEXT DEFAULT '',
                 max_price REAL,
+                max_price_usd REAL,
                 min_drop_pct REAL DEFAULT 25.0,
                 enabled INTEGER DEFAULT 1,
                 created_at TEXT NOT NULL
@@ -150,339 +487,692 @@ class Database:
                 status TEXT NOT NULL,
                 products_seen INTEGER DEFAULT 0,
                 alerts_created INTEGER DEFAULT 0,
-                error_message TEXT DEFAULT ''
+                error_message TEXT DEFAULT '',
+                duration_ms INTEGER DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_scans_store ON scan_runs(store_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS ignored_products (
+                product_key TEXT PRIMARY KEY,
+                store_name TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                reason TEXT DEFAULT 'Falso positivo',
+                created_at TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
 
     def _run_migrations(self) -> None:
-        alert_cols = {
-            row["name"]
-            for row in self._conn.execute("PRAGMA table_info(alerts)").fetchall()
-        }
-        for col, ddl in (
-            ("score", "INTEGER DEFAULT 50"),
-            ("max_csi", "INTEGER DEFAULT 0"),
-            ("csi_value", "REAL DEFAULT 0"),
-            ("cart_url", "TEXT DEFAULT ''"),
-            ("error_tag", "TEXT DEFAULT ''"),
-            ("liquidity", "TEXT DEFAULT 'media'"),
-            ("margin_ars", "REAL DEFAULT 0"),
-        ):
-            if col not in alert_cols:
-                self._conn.execute(f"ALTER TABLE alerts ADD COLUMN {col} {ddl}")
+        with self._conn:
+            alert_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(alerts)").fetchall()}
+            for col, ddl in (
+                ("score", "INTEGER DEFAULT 50"),
+                ("max_csi", "INTEGER DEFAULT 0"),
+                ("csi_value", "REAL DEFAULT 0"),
+                ("cart_url", "TEXT DEFAULT ''"),
+                ("error_tag", "TEXT DEFAULT ''"),
+                ("liquidity", "TEXT DEFAULT 'media'"),
+                ("fulfillment_tier", "TEXT DEFAULT 'media'"),
+                ("margin_ars", "REAL DEFAULT 0"),
+            ):
+                if col not in alert_cols:
+                    self._conn.execute(f"ALTER TABLE alerts ADD COLUMN {col} {ddl}")
 
-        prod_cols = {
-            row["name"]
-            for row in self._conn.execute("PRAGMA table_info(products)").fetchall()
-        }
-        for col, ddl in (
-            ("sku_id", "TEXT DEFAULT ''"),
-            ("seller_id", "TEXT DEFAULT ''"),
-            ("max_csi", "INTEGER DEFAULT 0"),
-            ("csi_value", "REAL DEFAULT 0"),
-            ("cart_url", "TEXT DEFAULT ''"),
-            ("is_all_time_low", "INTEGER DEFAULT 0"),
-            ("effective_price", "REAL DEFAULT 0"),
-        ):
-            if col not in prod_cols:
-                self._conn.execute(f"ALTER TABLE products ADD COLUMN {col} {ddl}")
+            prod_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(products)").fetchall()}
+            added_cat_group = False
+            for col, ddl in (
+                ("sku_id", "TEXT DEFAULT ''"),
+                ("seller_id", "TEXT DEFAULT ''"),
+                ("max_csi", "INTEGER DEFAULT 0"),
+                ("csi_value", "REAL DEFAULT 0"),
+                ("cart_url", "TEXT DEFAULT ''"),
+                ("is_all_time_low", "INTEGER DEFAULT 0"),
+                ("effective_price", "REAL DEFAULT 0"),
+                ("ean", "TEXT DEFAULT ''"),
+                ("currency", "TEXT DEFAULT 'ARS'"),
+                ("category_group", "TEXT DEFAULT ''"),
+            ):
+                if col not in prod_cols:
+                    self._conn.execute(f"ALTER TABLE products ADD COLUMN {col} {ddl}")
+                    if col == "category_group":
+                        added_cat_group = True
 
-        rule_cols = {
-            row["name"]
-            for row in self._conn.execute("PRAGMA table_info(watch_rules)").fetchall()
-        }
-        if "max_price_usd" not in rule_cols:
-            self._conn.execute("ALTER TABLE watch_rules ADD COLUMN max_price_usd REAL")
+            rule_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(watch_rules)").fetchall()}
+            if "max_price_usd" not in rule_cols:
+                self._conn.execute("ALTER TABLE watch_rules ADD COLUMN max_price_usd REAL")
 
-        scan_cols = {
-            row["name"]
-            for row in self._conn.execute("PRAGMA table_info(scan_runs)").fetchall()
-        }
-        if "duration_ms" not in scan_cols:
-            self._conn.execute("ALTER TABLE scan_runs ADD COLUMN duration_ms INTEGER DEFAULT 0")
-        self._conn.commit()
+            scan_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(scan_runs)").fetchall()}
+            if "duration_ms" not in scan_cols:
+                self._conn.execute("ALTER TABLE scan_runs ADD COLUMN duration_ms INTEGER DEFAULT 0")
+
+            hist_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(price_history)").fetchall()}
+            if "duration_sec" not in hist_cols:
+                self._conn.execute("ALTER TABLE price_history ADD COLUMN duration_sec REAL")
+
+            # Drop dead/redundant indexes that bloat DB & slow writes
+            self._conn.execute("DROP INDEX IF EXISTS idx_history_key_time")
+            self._conn.execute("DROP INDEX IF EXISTS idx_changes_recorded")
+
+            # Add optimized / partial / composite indexes
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_products_ean ON products(ean)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_products_cat_group ON products(category_group, in_stock)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_products_instock_drop "
+                "ON products(drop_from_median_pct DESC, list_discount_pct DESC, last_seen_at DESC) "
+                "WHERE in_stock = 1 AND current_price > 0"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_products_atl "
+                "ON products(drop_from_median_pct DESC, last_price_change_at DESC) "
+                "WHERE is_all_time_low = 1 AND in_stock = 1"
+            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_history_key_id ON price_history(product_key, id DESC)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_history_recorded ON price_history(recorded_at)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_changes_recorded_at ON price_changes(recorded_at)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_changes_store_id ON price_changes(store_id, id DESC)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alerts_key_type_id ON alerts(product_key, alert_type, id DESC)"
+            )
+
+            if added_cat_group:
+                rows = self._conn.execute("SELECT product_key, title, category FROM products").fetchall()
+                updates = []
+                for r in rows:
+                    grp = classify_category_group(r["title"], r["category"])
+                    if grp:
+                        updates.append((grp, r["product_key"]))
+                if updates:
+                    self._conn.executemany("UPDATE products SET category_group = ? WHERE product_key = ?", updates)
 
     # ---------- Settings ----------
     def get_settings(self) -> dict[str, Any]:
         with self._lock:
+            if self._settings_cache is not None:
+                return json.loads(json.dumps(self._settings_cache))
             rows = self._conn.execute("SELECT key, value_json FROM settings").fetchall()
-        merged = json.loads(json.dumps(DEFAULT_SETTINGS))
-        for row in rows:
-            try:
-                val = json.loads(row["value_json"])
-            except json.JSONDecodeError:
-                continue
-            if row["key"] == "enabled_stores" and isinstance(val, dict):
-                merged["enabled_stores"].update(val)
-            else:
-                merged[row["key"]] = val
-        return merged
+            merged = json.loads(json.dumps(DEFAULT_SETTINGS))
+            for row in rows:
+                key = row["key"]
+                try:
+                    val = json.loads(row["value_json"])
+                except json.JSONDecodeError:
+                    continue
+                if key == "enabled_stores":
+                    if isinstance(val, dict):
+                        merged["enabled_stores"].update({str(k): bool(v) for k, v in val.items()})
+                elif key in DEFAULT_SETTINGS:
+                    coerced = _coerce_setting_value(key, val, DEFAULT_SETTINGS[key])
+                    if coerced is not None:
+                        merged[key] = coerced
+                else:
+                    merged[key] = val
+            self._settings_cache = merged
+            return json.loads(json.dumps(merged))
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
-        current = self.get_settings()
         with self._lock:
-            for k, v in patch.items():
-                if k not in DEFAULT_SETTINGS:
-                    continue
-                if k == "enabled_stores" and isinstance(v, dict):
-                    merged_stores = dict(current.get("enabled_stores", {}))
-                    merged_stores.update({str(sk): bool(sv) for sk, sv in v.items()})
-                    v = merged_stores
+            current = self.get_settings()
+            with self._conn:
+                for k, v in patch.items():
+                    if k not in DEFAULT_SETTINGS:
+                        continue
+                    if k == "enabled_stores":
+                        if not isinstance(v, dict):
+                            continue
+                        merged_stores = dict(current.get("enabled_stores", {}))
+                        merged_stores.update({str(sk): bool(sv) for sk, sv in v.items()})
+                        v = merged_stores
+                    else:
+                        coerced = _coerce_setting_value(k, v, DEFAULT_SETTINGS[k])
+                        if coerced is None:
+                            continue
+                        v = coerced
+                    self._conn.execute(
+                        "INSERT INTO settings (key, value_json) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                        (k, json.dumps(v, ensure_ascii=False)),
+                    )
+            self._settings_cache = None
+            return self.get_settings()
+
+    def save_kv_internal(self, key: str, value: Any) -> None:
+        with self._lock:
+            with self._conn:
                 self._conn.execute(
                     "INSERT INTO settings (key, value_json) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-                    (k, json.dumps(v, ensure_ascii=False)),
+                    (key, json.dumps(value, ensure_ascii=False)),
                 )
-            self._conn.commit()
-        return self.get_settings()
+            self._settings_cache = None
+
+    def load_kv_internal(self, key: str) -> Any:
+        with self._lock:
+            row = self._conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return None
+            try:
+                return json.loads(row["value_json"])
+            except json.JSONDecodeError:
+                return None
 
     # ---------- Products & History ----------
     def get_product(self, product_key: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM products WHERE product_key = ?", (product_key,)
-            ).fetchone()
-            return dict(row) if row else None
+        conn, lock_needed = self._get_read_conn()
+        if lock_needed:
+            with self._lock:
+                row = conn.execute("SELECT * FROM products WHERE product_key = ?", (product_key,)).fetchone()
+                return dict(row) if row else None
+        row = conn.execute("SELECT * FROM products WHERE product_key = ?", (product_key,)).fetchone()
+        return dict(row) if row else None
 
-    def list_all_in_stock_products(self) -> list[dict[str, Any]]:
+    def list_all_in_stock_products(self, *, include_ignored: bool = False) -> list[dict[str, Any]]:
+        ignore_sql = "" if include_ignored else " AND product_key NOT IN (SELECT product_key FROM ignored_products)"
+        sql = (
+            "SELECT product_key, store_id, store_name, external_id, sku_id, seller_id, ean, "
+            "title, url, cart_url, image_url, category, brand, seller_name, is_official_seller, "
+            "current_price, list_price, median_price, drop_from_median_pct, effective_price, "
+            "max_csi, csi_value, is_all_time_low, in_stock, stock_qty, currency, category_group "
+            f"FROM products WHERE in_stock = 1 AND current_price > 0{ignore_sql}"
+        )
+        conn, lock_needed = self._get_read_conn()
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql).fetchall()]
+        return [dict(r) for r in conn.execute(sql).fetchall()]
+
+    def mark_unseen_store_products_out_of_stock(
+        self, store_id: str, seen_keys: set[str], *, min_seen_ratio: float = 0.70
+    ) -> int:
+        """Mark previously in-stock store SKUs as out of stock if missing from a healthy full scan."""
+        if not seen_keys:
+            return 0
         with self._lock:
             rows = self._conn.execute(
-                "SELECT product_key, store_id, store_name, external_id, sku_id, seller_id, "
-                "title, url, cart_url, image_url, category, brand, seller_name, is_official_seller, "
-                "current_price, list_price, max_csi, csi_value, is_all_time_low, in_stock, stock_qty "
-                "FROM products WHERE in_stock = 1 AND current_price > 0"
+                "SELECT product_key, current_price FROM products WHERE store_id = ? AND in_stock = 1",
+                (store_id,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            if not rows:
+                return 0
+            current_map = {str(r["product_key"]): float(r["current_price"] or 0.0) for r in rows}
+            min_required = max(10, int(len(current_map) * min_seen_ratio))
+            if len(seen_keys) < min_required:
+                return 0
+            missing = [pk for pk in current_map if pk not in seen_keys]
+            if not missing:
+                return 0
+            now = utcnow_iso()
+            with self._conn:
+                for i in range(0, len(missing), 400):
+                    chunk = missing[i : i + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    self._conn.execute(
+                        f"UPDATE products SET in_stock = 0, stock_qty = 0, is_all_time_low = 0, last_seen_at = ? "
+                        f"WHERE product_key IN ({placeholders})",
+                        [now, *chunk],
+                    )
+            self._stats_cache = None
+            return len(missing)
 
     def get_recent_prices(self, product_key: str, limit: int = 20) -> list[float]:
+        conn, lock_needed = self._get_read_conn()
+        sql = (
+            "SELECT price FROM price_history WHERE product_key = ? AND in_stock = 1 AND price > 0 "
+            "ORDER BY id DESC LIMIT ?"
+        )
+        if lock_needed:
+            with self._lock:
+                return [float(r["price"]) for r in conn.execute(sql, (product_key, limit)).fetchall()]
+        return [float(r["price"]) for r in conn.execute(sql, (product_key, limit)).fetchall()]
+
+    def get_recent_history_rows(self, product_key: str, limit: int = 80) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT price FROM price_history WHERE product_key = ? AND in_stock = 1 AND price > 0 "
-                "ORDER BY id DESC LIMIT ?",
+                "SELECT id, price, in_stock, recorded_at, duration_sec FROM price_history "
+                "WHERE product_key = ? ORDER BY id DESC LIMIT ?",
                 (product_key, limit),
             ).fetchall()
-            return [float(r["price"]) for r in rows]
+            rows_asc = [dict(r) for r in reversed(rows)]
+            if rows_asc and not any(r["in_stock"] and float(r["price"] or 0.0) > 0 for r in rows_asc):
+                in_stock_rows = self._conn.execute(
+                    "SELECT id, price, in_stock, recorded_at, duration_sec FROM price_history "
+                    "WHERE product_key = ? AND in_stock = 1 AND price > 0 ORDER BY id DESC LIMIT 20",
+                    (product_key,),
+                ).fetchall()
+                if in_stock_rows:
+                    existing_ids = {r["id"] for r in rows_asc}
+                    extra = [dict(r) for r in reversed(in_stock_rows) if r["id"] not in existing_ids]
+                    rows_asc = extra + rows_asc
+            return rows_asc
+
+    def recalculate_time_weighted_medians(self, product_keys: list[str] | None = None) -> int:
+        """Recompute time-weighted median_price, drop_from_median_pct and is_all_time_low in chunks."""
+        now = utcnow_iso()
+        updated_count = 0
+        with self._lock:
+            if product_keys is None:
+                rows = self._conn.execute(
+                    "SELECT product_key, current_price, min_price, median_price, drop_from_median_pct, "
+                    "is_all_time_low, in_stock, observations, last_seen_at "
+                    "FROM products WHERE product_key IN ("
+                    "  SELECT product_key FROM price_history GROUP BY product_key HAVING COUNT(*) >= 2"
+                    ")"
+                ).fetchall()
+            else:
+                if not product_keys:
+                    return 0
+                rows = []
+                for i in range(0, len(product_keys), 400):
+                    chunk = product_keys[i : i + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows.extend(
+                        self._conn.execute(
+                            "SELECT product_key, current_price, min_price, median_price, drop_from_median_pct, "
+                            "is_all_time_low, in_stock, observations, last_seen_at "
+                            f"FROM products WHERE product_key IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                    )
+
+            for i in range(0, len(rows), 250):
+                batch = rows[i : i + 250]
+                with self._conn:
+                    for row in batch:
+                        pk = str(row["product_key"])
+                        curr = float(row["current_price"] or 0.0)
+                        min_p = float(row["min_price"] or 0.0)
+                        in_stock = bool(row["in_stock"])
+                        obs = int(row["observations"] or 1)
+                        hist_rows = self.get_recent_history_rows(pk, limit=80)
+                        stats = compute_history_stats(
+                            hist_rows,
+                            now_iso=now,
+                            last_seen_iso=row["last_seen_at"],
+                            prev_in_stock=in_stock,
+                        )
+                        new_median = stats["median_price"]
+                        if new_median is None or new_median <= 0:
+                            continue
+                        drop_pct = (
+                            round((1.0 - curr / new_median) * 100.0, 1)
+                            if in_stock and new_median > curr > 0
+                            else 0.0
+                        )
+                        is_atl = (
+                            1
+                            if (
+                                in_stock
+                                and obs >= 3
+                                and curr > 0
+                                and curr <= min_p + 1.0
+                                and curr <= new_median * 0.92
+                            )
+                            else 0
+                        )
+                        if (
+                            abs(new_median - float(row["median_price"] or 0.0)) >= 0.5
+                            or abs(drop_pct - float(row["drop_from_median_pct"] or 0.0)) >= 0.1
+                            or is_atl != int(row["is_all_time_low"] or 0)
+                        ):
+                            self._conn.execute(
+                                "UPDATE products SET median_price = ?, drop_from_median_pct = ?, is_all_time_low = ? "
+                                "WHERE product_key = ?",
+                                (new_median, drop_pct, is_atl, pk),
+                            )
+                            updated_count += 1
+        return updated_count
+
+    def _upsert_one_locked(
+        self,
+        snap: ProductSnapshot,
+        prev: dict[str, Any] | None,
+        *,
+        now: str,
+        now_ts: float,
+        csi_monthly_rate_pct: float,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], bool]:
+        """Execute single upsert inside an active write transaction. Returns (prev, updated, state_changed)."""
+        eff_price, _ = compute_csi_present_value(
+            snap.price, int(snap.max_csi or 0), float(snap.csi_value or 0.0), csi_monthly_rate_pct
+        )
+        cat_group = classify_category_group(snap.title, snap.category)
+        currency_val = str(snap.currency or "ARS").upper()
+        in_stock_int = 1 if snap.in_stock else 0
+        is_off_int = 1 if snap.is_official_seller else 0
+        sku_id_new = str(snap.raw_meta.get("sku_id") or "")
+        seller_id_new = str(snap.raw_meta.get("seller_id") or "")
+        list_disc = snap.list_discount_pct
+
+        if prev is None:
+            self._conn.execute(
+                """
+                INSERT INTO products (
+                    product_key, store_id, store_name, external_id, title, url, image_url,
+                    category, brand, seller_name, is_official_seller, current_price,
+                    previous_price, list_price, min_price, max_price, median_price,
+                    list_discount_pct, drop_from_median_pct, in_stock, stock_qty,
+                    observations, first_seen_at, last_seen_at, last_price_change_at,
+                    sku_id, seller_id, max_csi, csi_value, cart_url, is_all_time_low,
+                    effective_price, ean, currency, category_group
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    snap.product_key, snap.store_id, snap.store_name, snap.external_id,
+                    snap.title, snap.url, snap.image_url, snap.category, snap.brand,
+                    snap.seller_name, is_off_int, snap.price, None, snap.list_price,
+                    snap.price, snap.price, snap.price, list_disc, 0.0,
+                    in_stock_int, snap.stock_qty, 1, now, now, now,
+                    sku_id_new, seller_id_new, int(snap.max_csi or 0),
+                    float(snap.csi_value or 0.0), snap.cart_url, 0,
+                    eff_price, snap.ean or "", currency_val, cat_group,
+                ),
+            )
+            self._conn.execute(
+                "INSERT INTO price_history (product_key, price, list_price, in_stock, recorded_at, duration_sec) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (snap.product_key, snap.price, snap.list_price, in_stock_int, now, 0.0),
+            )
+            updated_dict: dict[str, Any] = {
+                "product_key": snap.product_key, "store_id": snap.store_id, "store_name": snap.store_name,
+                "external_id": snap.external_id, "title": snap.title, "url": snap.url,
+                "image_url": snap.image_url, "category": snap.category, "brand": snap.brand,
+                "seller_name": snap.seller_name, "is_official_seller": is_off_int,
+                "current_price": snap.price, "previous_price": None, "list_price": snap.list_price,
+                "min_price": snap.price, "max_price": snap.price, "median_price": snap.price,
+                "list_discount_pct": list_disc, "drop_from_median_pct": 0.0,
+                "in_stock": in_stock_int, "stock_qty": snap.stock_qty, "observations": 1,
+                "first_seen_at": now, "last_seen_at": now, "last_price_change_at": now,
+                "sku_id": sku_id_new, "seller_id": seller_id_new,
+                "max_csi": int(snap.max_csi or 0), "csi_value": float(snap.csi_value or 0.0),
+                "cart_url": snap.cart_url, "is_all_time_low": 0, "effective_price": eff_price,
+                "ean": snap.ean or "", "currency": currency_val, "category_group": cat_group,
+                "_hist_weighted": [], "_prev_held_sec": 0.0, "_total_in_stock_sec": 0.0,
+            }
+            return None, updated_dict, True
+
+        old_price = float(prev["current_price"])
+        old_stock = bool(prev["in_stock"])
+        price_changed = abs(old_price - snap.price) >= 1.0
+        stock_changed = old_stock != snap.in_stock
+        last_seen_ts = _parse_iso_ts(prev.get("last_seen_at"))
+        gap_sec = max(0.0, now_ts - last_seen_ts) if last_seen_ts is not None else 0.0
+        close_extra = gap_sec if gap_sec <= _HISTORY_GAP_CAP_SEC else 0.0
+
+        # Fast-path unchanged SKUs: skip 80-row history scan & full 30-col rewrite!
+        if not price_changed and not stock_changed:
+            observations = int(prev["observations"]) + 1
+            sku_id = sku_id_new or str(prev.get("sku_id") or "")
+            seller_id = seller_id_new or str(prev.get("seller_id") or "")
+            ean_val = str(snap.ean or prev.get("ean") or "")
+            median_price = float(prev["median_price"])
+            drop_from_median = float(prev["drop_from_median_pct"] or 0.0)
+            is_atl = int(prev.get("is_all_time_low") or 0)
+            img_final = snap.image_url or str(prev.get("image_url") or "")
+            cat_final = snap.category or str(prev.get("category") or "")
+            brand_final = snap.brand or str(prev.get("brand") or "")
+
+            self._conn.execute(
+                """
+                UPDATE products SET
+                    title = ?, url = ?, image_url = ?, category = ?, brand = ?,
+                    seller_name = ?, is_official_seller = ?, list_price = ?,
+                    list_discount_pct = ?, stock_qty = ?, observations = ?,
+                    last_seen_at = ?, sku_id = ?, seller_id = ?, max_csi = ?,
+                    csi_value = ?, cart_url = ?, effective_price = ?, ean = ?,
+                    currency = ?, category_group = ?
+                WHERE product_key = ?
+                """,
+                (
+                    snap.title, snap.url, img_final, cat_final, brand_final,
+                    snap.seller_name, is_off_int, snap.list_price,
+                    list_disc, snap.stock_qty, observations,
+                    now, sku_id, seller_id, int(snap.max_csi or 0),
+                    float(snap.csi_value or 0.0), snap.cart_url, eff_price, ean_val,
+                    currency_val, cat_group, snap.product_key,
+                ),
+            )
+            # Price & stock are confirmed STILL active right now, so accumulate full elapsed time
+            if gap_sec > 0:
+                prev_lpc_ts = _parse_iso_ts(prev.get("last_price_change_at"))
+                legacy_base = (
+                    max(0.0, last_seen_ts - prev_lpc_ts)
+                    if (last_seen_ts is not None and prev_lpc_ts is not None)
+                    else 0.0
+                )
+                self._conn.execute(
+                    "UPDATE price_history SET duration_sec = ROUND(COALESCE(duration_sec, ?) + ?, 1) "
+                    "WHERE id = (SELECT id FROM price_history WHERE product_key = ? ORDER BY id DESC LIMIT 1)",
+                    (legacy_base, gap_sec, snap.product_key),
+                )
+
+            updated_dict = dict(prev)
+            updated_dict.update(
+                {
+                    "title": snap.title, "url": snap.url, "image_url": img_final,
+                    "category": cat_final, "brand": brand_final, "seller_name": snap.seller_name,
+                    "is_official_seller": is_off_int, "list_price": snap.list_price,
+                    "list_discount_pct": list_disc, "stock_qty": snap.stock_qty,
+                    "observations": observations, "last_seen_at": now,
+                    "sku_id": sku_id, "seller_id": seller_id, "max_csi": int(snap.max_csi or 0),
+                    "csi_value": float(snap.csi_value or 0.0), "cart_url": snap.cart_url,
+                    "effective_price": eff_price, "ean": ean_val,
+                    "currency": currency_val, "category_group": cat_group,
+                    "median_price": median_price, "drop_from_median_pct": drop_from_median,
+                    "is_all_time_low": is_atl,
+                    "_hist_weighted": [], "_prev_held_sec": 0.0, "_total_in_stock_sec": 0.0,
+                }
+            )
+            return prev, updated_dict, False
+
+        # Transition path (price or stock changed): compute full time-weighted stats
+        history_rows = self.get_recent_history_rows(snap.product_key, limit=80)
+        hist_stats = compute_history_stats(
+            history_rows,
+            now_iso=now,
+            last_seen_iso=prev.get("last_seen_at"),
+            prev_in_stock=old_stock,
+        )
+
+        # Dedup strictly against the ACTUAL latest history row (kills mark_unseen 46.6% duplicate bug!)
+        should_insert_hist = True
+        if history_rows:
+            last_hist = history_rows[-1]
+            same_as_last = (
+                abs(float(last_hist.get("price") or 0.0) - snap.price) < 1.0
+                and bool(last_hist.get("in_stock")) == snap.in_stock
+            )
+            if old_stock and last_hist.get("duration_sec") is None:
+                last_start = _parse_iso_ts(last_hist.get("recorded_at"))
+                if last_seen_ts is not None and gap_sec > _HISTORY_GAP_CAP_SEC:
+                    seg_end = last_seen_ts
+                else:
+                    seg_end = now_ts
+                closed_dur = max(_HISTORY_MIN_SEGMENT_SEC, seg_end - last_start) if last_start else _HISTORY_MIN_SEGMENT_SEC
+                self._conn.execute(
+                    "UPDATE price_history SET duration_sec = ? WHERE id = ? AND duration_sec IS NULL",
+                    (round(closed_dur, 1), int(last_hist["id"])),
+                )
+            elif old_stock and last_hist.get("duration_sec") is not None:
+                self._conn.execute(
+                    "UPDATE price_history SET duration_sec = ROUND(MAX(?, duration_sec + ?), 1) WHERE id = ?",
+                    (_HISTORY_MIN_SEGMENT_SEC, close_extra, int(last_hist["id"])),
+                )
+            if same_as_last:
+                should_insert_hist = False
+
+        if should_insert_hist:
+            self._conn.execute(
+                "INSERT INTO price_history (product_key, price, list_price, in_stock, recorded_at, duration_sec) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (snap.product_key, snap.price, snap.list_price, in_stock_int, now, 0.0),
+            )
+
+        if price_changed and snap.in_stock and old_price > 0 and snap.price > 0:
+            change_pct = round(((snap.price - old_price) / old_price) * 100.0, 1)
+            if abs(change_pct) >= 3.0:
+                self._conn.execute(
+                    """
+                    INSERT INTO price_changes (
+                        product_key, store_id, store_name, title, url, image_url,
+                        seller_name, old_price, new_price, change_pct, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snap.product_key, snap.store_id, snap.store_name, snap.title,
+                        snap.url, snap.image_url or prev.get("image_url", ""),
+                        snap.seller_name, old_price, snap.price, change_pct, now,
+                    ),
+                )
+
+        if hist_stats["median_price"] is not None:
+            median_price = float(hist_stats["median_price"])
+        elif old_stock and old_price > 0:
+            median_price = old_price
+        elif snap.in_stock and snap.price > 0:
+            median_price = snap.price
+        else:
+            median_price = float(prev["median_price"])
+
+        drop_from_median = (
+            round((1.0 - snap.price / median_price) * 100.0, 1)
+            if snap.in_stock and median_price > snap.price > 0
+            else 0.0
+        )
+
+        # Only update min_price when actually IN STOCK so OOS $1 placeholders never poison min_price
+        new_min = (
+            min(float(prev["min_price"]), snap.price)
+            if (snap.in_stock and snap.price > 0)
+            else float(prev["min_price"])
+        )
+        new_max = max(float(prev["max_price"]), snap.price)
+        observations = int(prev["observations"]) + 1
+        prev_price = old_price if price_changed else prev["previous_price"]
+        last_price_change = now if price_changed else prev["last_price_change_at"]
+
+        sku_id = sku_id_new or str(prev.get("sku_id") or "")
+        seller_id = seller_id_new or str(prev.get("seller_id") or "")
+        ean_val = str(snap.ean or prev.get("ean") or "")
+        img_final = snap.image_url or str(prev.get("image_url") or "")
+        cat_final = snap.category or str(prev.get("category") or "")
+        brand_final = snap.brand or str(prev.get("brand") or "")
+        is_atl = (
+            1
+            if (
+                snap.in_stock
+                and observations >= 3
+                and snap.price <= new_min + 1.0
+                and median_price > 0
+                and snap.price <= median_price * 0.92
+            )
+            else 0
+        )
+        self._conn.execute(
+            """
+            UPDATE products SET
+                title = ?, url = ?, image_url = ?, category = ?, brand = ?,
+                seller_name = ?, is_official_seller = ?, current_price = ?,
+                previous_price = ?, list_price = ?, min_price = ?, max_price = ?,
+                median_price = ?, list_discount_pct = ?, drop_from_median_pct = ?,
+                in_stock = ?, stock_qty = ?, observations = ?, last_seen_at = ?,
+                last_price_change_at = ?, sku_id = ?, seller_id = ?, max_csi = ?,
+                csi_value = ?, cart_url = ?, is_all_time_low = ?, effective_price = ?,
+                ean = ?, currency = ?, category_group = ?
+            WHERE product_key = ?
+            """,
+            (
+                snap.title, snap.url, img_final, cat_final, brand_final,
+                snap.seller_name, is_off_int, snap.price, prev_price, snap.list_price,
+                new_min, new_max, median_price, list_disc, drop_from_median,
+                in_stock_int, snap.stock_qty, observations, now, last_price_change,
+                sku_id, seller_id, int(snap.max_csi or 0), float(snap.csi_value or 0.0),
+                snap.cart_url, is_atl, eff_price, ean_val, currency_val, cat_group,
+                snap.product_key,
+            ),
+        )
+
+        updated_dict = dict(prev)
+        updated_dict.update(
+            {
+                "title": snap.title, "url": snap.url, "image_url": img_final,
+                "category": cat_final, "brand": brand_final, "seller_name": snap.seller_name,
+                "is_official_seller": is_off_int, "current_price": snap.price,
+                "previous_price": prev_price, "list_price": snap.list_price,
+                "min_price": new_min, "max_price": new_max, "median_price": median_price,
+                "list_discount_pct": list_disc, "drop_from_median_pct": drop_from_median,
+                "in_stock": in_stock_int, "stock_qty": snap.stock_qty,
+                "observations": observations, "last_seen_at": now,
+                "last_price_change_at": last_price_change,
+                "sku_id": sku_id, "seller_id": seller_id,
+                "max_csi": int(snap.max_csi or 0), "csi_value": float(snap.csi_value or 0.0),
+                "cart_url": snap.cart_url, "is_all_time_low": is_atl,
+                "effective_price": eff_price, "ean": ean_val,
+                "currency": currency_val, "category_group": cat_group,
+                "_hist_weighted": hist_stats["weighted_in_stock"],
+                "_prev_held_sec": hist_stats["last_in_stock_duration"],
+                "_total_in_stock_sec": hist_stats["total_in_stock_sec"],
+            }
+        )
+        return prev, updated_dict, True
 
     def upsert_product(
         self, snap: ProductSnapshot, *, csi_monthly_rate_pct: float = 2.5
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """Insert or update product snapshot and return (previous_record, updated_record)."""
         now = utcnow_iso()
-        eff_price, _ = compute_csi_present_value(
-            snap.price, int(snap.max_csi or 0), float(snap.csi_value or 0.0), csi_monthly_rate_pct
-        )
+        now_ts = _parse_iso_ts(now) or datetime.now(timezone.utc).timestamp()
         with self._lock:
             prev_row = self._conn.execute(
                 "SELECT * FROM products WHERE product_key = ?", (snap.product_key,)
             ).fetchone()
             prev = dict(prev_row) if prev_row else None
-
-            if prev is None:
-                median_price = snap.price
-                min_price = snap.price
-                max_price = snap.price
-                prev_price = None
-                observations = 1
-                first_seen = now
-                last_price_change = now
-                drop_from_median = 0.0
-
-                sku_id = str(snap.raw_meta.get("sku_id") or "")
-                seller_id = str(snap.raw_meta.get("seller_id") or "")
-                self._conn.execute(
-                    """
-                    INSERT INTO products (
-                        product_key, store_id, store_name, external_id, title, url, image_url,
-                        category, brand, seller_name, is_official_seller, current_price,
-                        previous_price, list_price, min_price, max_price, median_price,
-                        list_discount_pct, drop_from_median_pct, in_stock, stock_qty,
-                        observations, first_seen_at, last_seen_at, last_price_change_at,
-                        sku_id, seller_id, max_csi, csi_value, cart_url, is_all_time_low, effective_price
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        snap.product_key,
-                        snap.store_id,
-                        snap.store_name,
-                        snap.external_id,
-                        snap.title,
-                        snap.url,
-                        snap.image_url,
-                        snap.category,
-                        snap.brand,
-                        snap.seller_name,
-                        1 if snap.is_official_seller else 0,
-                        snap.price,
-                        prev_price,
-                        snap.list_price,
-                        min_price,
-                        max_price,
-                        median_price,
-                        snap.list_discount_pct,
-                        drop_from_median,
-                        1 if snap.in_stock else 0,
-                        snap.stock_qty,
-                        observations,
-                        first_seen,
-                        now,
-                        last_price_change,
-                        sku_id,
-                        seller_id,
-                        int(snap.max_csi or 0),
-                        float(snap.csi_value or 0.0),
-                        snap.cart_url,
-                        0,
-                        eff_price,
-                    ),
+            with self._conn:
+                prev_out, updated, changed = self._upsert_one_locked(
+                    snap, prev, now=now, now_ts=now_ts, csi_monthly_rate_pct=csi_monthly_rate_pct
                 )
-                self._conn.execute(
-                    "INSERT INTO price_history (product_key, price, list_price, in_stock, recorded_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (snap.product_key, snap.price, snap.list_price, 1 if snap.in_stock else 0, now),
-                )
-            else:
-                old_price = float(prev["current_price"])
-                old_stock = bool(prev["in_stock"])
-                price_changed = abs(old_price - snap.price) >= 1.0
-                stock_changed = old_stock != snap.in_stock
+            if changed:
+                self._stats_cache = None
+            return prev_out, updated
 
-                recent_prices = self.get_recent_prices(snap.product_key, limit=20)
-                if price_changed or stock_changed or not recent_prices:
-                    self._conn.execute(
-                        "INSERT INTO price_history (product_key, price, list_price, in_stock, recorded_at) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (snap.product_key, snap.price, snap.list_price, 1 if snap.in_stock else 0, now),
-                    )
+    def upsert_products_batch(
+        self,
+        snaps: list[ProductSnapshot],
+        *,
+        csi_monthly_rate_pct: float = 2.5,
+        chunk_size: int = 250,
+    ) -> tuple[list[tuple[ProductSnapshot, dict[str, Any] | None, dict[str, Any]]], int]:
+        """Batch-upsert snapshots in chunked transactions. Returns (results, state_changes_count)."""
+        if not snaps:
+            return [], 0
+        now = utcnow_iso()
+        now_ts = _parse_iso_ts(now) or datetime.now(timezone.utc).timestamp()
+        results: list[tuple[ProductSnapshot, dict[str, Any] | None, dict[str, Any]]] = []
+        changes = 0
 
-                # Record meaningful live price movements (>= 3%) for the live Changes Radar
-                if price_changed and snap.in_stock and old_price > 0 and snap.price > 0:
-                    change_pct = round(((snap.price - old_price) / old_price) * 100.0, 1)
-                    if abs(change_pct) >= 3.0:
-                        self._conn.execute(
-                            """
-                            INSERT INTO price_changes (
-                                product_key, store_id, store_name, title, url, image_url,
-                                seller_name, old_price, new_price, change_pct, recorded_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                snap.product_key,
-                                snap.store_id,
-                                snap.store_name,
-                                snap.title,
-                                snap.url,
-                                snap.image_url or prev.get("image_url", ""),
-                                snap.seller_name,
-                                old_price,
-                                snap.price,
-                                change_pct,
-                                now,
-                            ),
+        for i in range(0, len(snaps), chunk_size):
+            chunk = snaps[i : i + chunk_size]
+            keys = list({s.product_key for s in chunk})
+            with self._lock:
+                prev_map: dict[str, dict[str, Any]] = {}
+                for j in range(0, len(keys), 400):
+                    ksub = keys[j : j + 400]
+                    ph = ",".join("?" for _ in ksub)
+                    for r in self._conn.execute(f"SELECT * FROM products WHERE product_key IN ({ph})", ksub).fetchall():
+                        prev_map[str(r["product_key"])] = dict(r)
+                with self._conn:
+                    for snap in chunk:
+                        prev = prev_map.get(snap.product_key)
+                        prev_out, updated, changed = self._upsert_one_locked(
+                            snap, prev, now=now, now_ts=now_ts, csi_monthly_rate_pct=csi_monthly_rate_pct
                         )
-
-                hist_for_median = recent_prices if recent_prices else [old_price]
-                median_price = float(statistics.median(hist_for_median))
-                drop_from_median = (
-                    round((1.0 - snap.price / median_price) * 100.0, 1)
-                    if median_price > snap.price > 0
-                    else 0.0
-                )
-
-                new_min = min(float(prev["min_price"]), snap.price) if snap.price > 0 else float(prev["min_price"])
-                new_max = max(float(prev["max_price"]), snap.price)
-                observations = int(prev["observations"]) + 1
-                prev_price = old_price if price_changed else prev["previous_price"]
-                last_price_change = now if price_changed else prev["last_price_change_at"]
-
-                sku_id = str(snap.raw_meta.get("sku_id") or prev.get("sku_id") or "")
-                seller_id = str(snap.raw_meta.get("seller_id") or prev.get("seller_id") or "")
-                is_atl = (
-                    1
-                    if (
-                        snap.in_stock
-                        and observations >= 3
-                        and snap.price <= new_min + 1.0
-                        and median_price > 0
-                        and snap.price <= median_price * 0.92
-                    )
-                    else 0
-                )
-                self._conn.execute(
-                    """
-                    UPDATE products SET
-                        title = ?,
-                        url = ?,
-                        image_url = CASE WHEN ? != '' THEN ? ELSE image_url END,
-                        category = CASE WHEN ? != '' THEN ? ELSE category END,
-                        brand = CASE WHEN ? != '' THEN ? ELSE brand END,
-                        seller_name = ?,
-                        is_official_seller = ?,
-                        current_price = ?,
-                        previous_price = ?,
-                        list_price = ?,
-                        min_price = ?,
-                        max_price = ?,
-                        median_price = ?,
-                        list_discount_pct = ?,
-                        drop_from_median_pct = ?,
-                        in_stock = ?,
-                        stock_qty = ?,
-                        observations = ?,
-                        last_seen_at = ?,
-                        last_price_change_at = ?,
-                        sku_id = ?,
-                        seller_id = ?,
-                        max_csi = ?,
-                        csi_value = ?,
-                        cart_url = ?,
-                        is_all_time_low = ?,
-                        effective_price = ?
-                    WHERE product_key = ?
-                    """,
-                    (
-                        snap.title,
-                        snap.url,
-                        snap.image_url,
-                        snap.image_url,
-                        snap.category,
-                        snap.category,
-                        snap.brand,
-                        snap.brand,
-                        snap.seller_name,
-                        1 if snap.is_official_seller else 0,
-                        snap.price,
-                        prev_price,
-                        snap.list_price,
-                        new_min,
-                        new_max,
-                        median_price,
-                        snap.list_discount_pct,
-                        drop_from_median,
-                        1 if snap.in_stock else 0,
-                        snap.stock_qty,
-                        observations,
-                        now,
-                        last_price_change,
-                        sku_id,
-                        seller_id,
-                        int(snap.max_csi or 0),
-                        float(snap.csi_value or 0.0),
-                        snap.cart_url,
-                        is_atl,
-                        eff_price,
-                        snap.product_key,
-                    ),
-                )
-
-            self._conn.commit()
-            updated_row = self._conn.execute(
-                "SELECT * FROM products WHERE product_key = ?", (snap.product_key,)
-            ).fetchone()
-            return prev, dict(updated_row)
+                        prev_map[snap.product_key] = {k: v for k, v in updated.items() if not k.startswith("_")}
+                        results.append((snap, prev_out, updated))
+                        if changed:
+                            changes += 1
+        if changes:
+            self._stats_cache = None
+        return results, changes
 
     def list_products(
         self,
@@ -510,34 +1200,20 @@ class Database:
             clauses.append("is_all_time_low = 1")
         if min_csi > 0:
             clauses.append("max_csi >= ?")
-            params.append(min_csi)
+            params.append(int(min_csi))
         if store_id:
             clauses.append("store_id = ?")
             params.append(store_id)
         if min_discount > 0:
             clauses.append("(list_discount_pct >= ? OR drop_from_median_pct >= ?)")
-            params.extend([min_discount, min_discount])
+            params.extend([float(min_discount), float(min_discount)])
+        if category_group in _GROUP_KEYWORDS:
+            clauses.append("category_group = ?")
+            params.append(category_group)
 
-        group_keywords: dict[str, list[str]] = {
-            "tv": ["smart tv", "televisor", "oled", "qled", "nanocell"],
-            "phone": ["celular", "smartphone", "galaxy", "iphone", "moto ", "motorola", "redmi"],
-            "notebook": ["notebook", "macbook", "laptop"],
-            "gpu": ["rtx", "radeon", "geforce", "placa de video"],
-            "cpu": ["procesador", "ryzen", "core i5", "core i7", "core i9", "core ultra"],
-            "monitor": ["monitor"],
-            "console": ["playstation", "ps5", "nintendo switch", "xbox"],
-            "audio": ["auricular", "parlante", "soundbar", "buds", "airpods", "headset"],
-            "electro": ["heladera", "lavarropas", "aire acondicionado", "cafetera", "freidora", "microondas", "lavavajillas"],
-        }
-        if category_group in group_keywords:
-            ors = []
-            for kw in group_keywords[category_group]:
-                ors.append("LOWER(title) LIKE ?")
-                params.append(f"%{kw}%")
-            clauses.append("(" + " OR ".join(ors) + ")")
-
-        if search.strip():
-            tokens = [t for t in search.strip().split() if t]
+        clean_search = (search or "").strip()[:120]
+        if clean_search:
+            tokens = [t for t in clean_search.split() if t][:8]
             for token in tokens:
                 clauses.append(
                     "(LOWER(title) LIKE ? OR LOWER(brand) LIKE ? OR LOWER(category) LIKE ? OR LOWER(seller_name) LIKE ?)"
@@ -545,6 +1221,8 @@ class Database:
                 like = f"%{token.lower()}%"
                 params.extend([like, like, like, like])
 
+        safe_limit = max(1, min(int(limit), 2500))
+        safe_offset = max(0, min(int(offset), 10_000))
         where = " AND ".join(clauses)
         order_map = {
             "drop": "drop_from_median_pct DESC, list_discount_pct DESC, last_seen_at DESC",
@@ -557,33 +1235,48 @@ class Database:
         }
         order_sql = order_map.get(sort_by, order_map["drop"])
 
-        with self._lock:
-            total = self._conn.execute(
-                f"SELECT COUNT(*) AS c FROM products WHERE {where}", params
-            ).fetchone()["c"]
-            rows = self._conn.execute(
+        conn, lock_needed = self._get_read_conn()
+        if lock_needed:
+            with self._lock:
+                total = conn.execute(f"SELECT COUNT(*) AS c FROM products WHERE {where}", params).fetchone()["c"]
+                rows = conn.execute(
+                    f"SELECT * FROM products WHERE {where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                    [*params, safe_limit, safe_offset],
+                ).fetchall()
+        else:
+            total = conn.execute(f"SELECT COUNT(*) AS c FROM products WHERE {where}", params).fetchone()["c"]
+            rows = conn.execute(
                 f"SELECT * FROM products WHERE {where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                [*params, limit, offset],
+                [*params, safe_limit, safe_offset],
             ).fetchall()
         return {"total": total, "items": [dict(r) for r in rows]}
 
     def list_all_time_lows(self, limit: int = 40) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM products WHERE is_all_time_low = 1 AND in_stock = 1 "
-                "ORDER BY drop_from_median_pct DESC, last_price_change_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        conn, lock_needed = self._get_read_conn()
+        sql = (
+            "SELECT * FROM products WHERE is_all_time_low = 1 AND in_stock = 1 "
+            "AND product_key NOT IN (SELECT product_key FROM ignored_products) "
+            "ORDER BY drop_from_median_pct DESC, last_price_change_at DESC LIMIT ?"
+        )
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, (limit,)).fetchall()]
+        return [dict(r) for r in conn.execute(sql, (limit,)).fetchall()]
 
     def get_product_history(self, product_key: str, limit: int = 120) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT price, list_price, in_stock, recorded_at FROM price_history "
-                "WHERE product_key = ? ORDER BY id ASC LIMIT ?",
-                (product_key, limit),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        """Return the MOST RECENT `limit` history rows ordered chronologically (oldest -> newest)."""
+        safe_limit = max(1, min(int(limit), 500))
+        sql = (
+            "SELECT price, list_price, in_stock, recorded_at FROM ("
+            "  SELECT id, price, list_price, in_stock, recorded_at "
+            "  FROM price_history WHERE product_key = ? ORDER BY id DESC LIMIT ?"
+            ") ORDER BY id ASC"
+        )
+        conn, lock_needed = self._get_read_conn()
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, (product_key, safe_limit)).fetchall()]
+        return [dict(r) for r in conn.execute(sql, (product_key, safe_limit)).fetchall()]
 
     def list_recent_changes(
         self,
@@ -608,87 +1301,272 @@ class Database:
             clauses.append("store_id = ?")
             params.append(store_id)
         where = " AND ".join(clauses)
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM price_changes WHERE {where} ORDER BY id DESC LIMIT ?",
-                [*params, limit],
-            ).fetchall()
-            return [dict(r) for r in rows]
+        safe_limit = max(1, min(int(limit), 500))
+        sql = f"SELECT * FROM price_changes WHERE {where} ORDER BY id DESC LIMIT ?"
+        conn, lock_needed = self._get_read_conn()
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, [*params, safe_limit]).fetchall()]
+        return [dict(r) for r in conn.execute(sql, [*params, safe_limit]).fetchall()]
 
-    def prune_old_history(self, days: int = 30) -> int:
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    def compact_duplicate_history(self, batch_size: int = 10000) -> int:
+        """Losslessly remove consecutive identical (price, in_stock) rows in price_history, merging duration_sec."""
+        deleted_total = 0
         with self._lock:
-            cur1 = self._conn.execute("DELETE FROM price_history WHERE recorded_at < ?", (cutoff,))
-            cur2 = self._conn.execute("DELETE FROM price_changes WHERE recorded_at < ?", (cutoff,))
-            self._conn.execute(
-                "DELETE FROM scan_runs WHERE id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 1000)"
-            )
-            self._conn.commit()
-            return int(cur1.rowcount + cur2.rowcount)
+            keys = [
+                str(r[0])
+                for r in self._conn.execute(
+                    "SELECT product_key FROM price_history GROUP BY product_key HAVING COUNT(*) > 1"
+                ).fetchall()
+            ]
+            to_delete: list[int] = []
+            to_update: list[tuple[float, int]] = []
+
+            for pk in keys:
+                rows = self._conn.execute(
+                    "SELECT id, price, in_stock, duration_sec FROM price_history "
+                    "WHERE product_key = ? ORDER BY id ASC",
+                    (pk,),
+                ).fetchall()
+                if len(rows) <= 1:
+                    continue
+                keep_id = int(rows[0]["id"])
+                keep_price = float(rows[0]["price"] or 0.0)
+                keep_stock = int(rows[0]["in_stock"])
+                keep_dur = float(rows[0]["duration_sec"] or 0.0)
+                dur_changed = False
+
+                for r in rows[1:]:
+                    rid = int(r["id"])
+                    rp = float(r["price"] or 0.0)
+                    rs = int(r["in_stock"])
+                    rd = float(r["duration_sec"] or 0.0)
+                    if abs(rp - keep_price) < 1.0 and rs == keep_stock:
+                        to_delete.append(rid)
+                        if rd > 0:
+                            keep_dur += rd
+                            dur_changed = True
+                    else:
+                        if dur_changed:
+                            to_update.append((round(keep_dur, 1), keep_id))
+                        keep_id, keep_price, keep_stock, keep_dur = rid, rp, rs, rd
+                        dur_changed = False
+                if dur_changed:
+                    to_update.append((round(keep_dur, 1), keep_id))
+
+                if len(to_delete) >= batch_size:
+                    with self._conn:
+                        if to_update:
+                            self._conn.executemany(
+                                "UPDATE price_history SET duration_sec = ? WHERE id = ?", to_update
+                            )
+                        for i in range(0, len(to_delete), 500):
+                            chunk = to_delete[i : i + 500]
+                            ph = ",".join("?" for _ in chunk)
+                            self._conn.execute(f"DELETE FROM price_history WHERE id IN ({ph})", chunk)
+                    deleted_total += len(to_delete)
+                    to_delete.clear()
+                    to_update.clear()
+
+            if to_delete or to_update:
+                with self._conn:
+                    if to_update:
+                        self._conn.executemany(
+                            "UPDATE price_history SET duration_sec = ? WHERE id = ?", to_update
+                        )
+                    for i in range(0, len(to_delete), 500):
+                        chunk = to_delete[i : i + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        self._conn.execute(f"DELETE FROM price_history WHERE id IN ({ph})", chunk)
+                deleted_total += len(to_delete)
+        return deleted_total
+
+    def prune_old_history(self, days: int = 30, *, batch_size: int = 5000) -> int:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        stale_oos_cutoff = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat(timespec="seconds")
+        total_deleted = 0
+
+        with self._lock:
+            # Always keep the latest row per product_key so stable products don't lose their baseline
+            while True:
+                with self._conn:
+                    cur = self._conn.execute(
+                        "DELETE FROM price_history WHERE id IN ("
+                        "  SELECT h.id FROM price_history h "
+                        "  LEFT JOIN (SELECT product_key, MAX(id) AS max_id FROM price_history GROUP BY product_key) m "
+                        "    ON h.product_key = m.product_key "
+                        "  WHERE h.recorded_at < ? AND h.id != COALESCE(m.max_id, -1) "
+                        "  LIMIT ?"
+                        ")",
+                        (cutoff, batch_size),
+                    )
+                deleted = int(cur.rowcount or 0)
+                total_deleted += deleted
+                if deleted < batch_size:
+                    break
+
+            while True:
+                with self._conn:
+                    cur2 = self._conn.execute(
+                        "DELETE FROM price_changes WHERE id IN ("
+                        "  SELECT id FROM price_changes WHERE recorded_at < ? LIMIT ?"
+                        ")",
+                        (cutoff, batch_size),
+                    )
+                deleted2 = int(cur2.rowcount or 0)
+                total_deleted += deleted2
+                if deleted2 < batch_size:
+                    break
+
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM scan_runs WHERE id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 1000)"
+                )
+                self._conn.execute(
+                    "DELETE FROM products WHERE in_stock = 0 AND last_seen_at < ? "
+                    "AND product_key NOT IN (SELECT product_key FROM ignored_products)",
+                    (stale_oos_cutoff,),
+                )
+            if not self._is_memory:
+                try:
+                    self._conn.execute("PRAGMA incremental_vacuum(2000);")
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    self._conn.execute("PRAGMA optimize;")
+                except Exception:
+                    pass
+        self._stats_cache = None
+        return total_deleted
+
+    # ---------- Ignored Products (Persistent False-Positive Blacklist) ----------
+    def is_ignored(self, product_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM ignored_products WHERE product_key = ?", (product_key,)
+            ).fetchone()
+            return row is not None
+
+    def ignore_product(
+        self, product_key: str, *, title: str = "", store_name: str = "", reason: str = "Falso positivo"
+    ) -> dict[str, Any]:
+        now = utcnow_iso()
+        with self._lock:
+            with self._conn:
+                if not title or not store_name:
+                    prod = self._conn.execute(
+                        "SELECT title, store_name FROM products WHERE product_key = ?", (product_key,)
+                    ).fetchone()
+                    if prod:
+                        title = title or str(prod["title"] or "")
+                        store_name = store_name or str(prod["store_name"] or "")
+                self._conn.execute(
+                    """
+                    INSERT INTO ignored_products (product_key, store_name, title, reason, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(product_key) DO UPDATE SET
+                        reason = excluded.reason,
+                        created_at = excluded.created_at
+                    """,
+                    (product_key, store_name, title or product_key, reason or "Falso positivo", now),
+                )
+                self._conn.execute(
+                    "UPDATE alerts SET acknowledged = 1 WHERE product_key = ?", (product_key,)
+                )
+            row = self._conn.execute(
+                "SELECT * FROM ignored_products WHERE product_key = ?", (product_key,)
+            ).fetchone()
+            self._stats_cache = None
+            return dict(row)
+
+    def unignore_product(self, product_key: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM ignored_products WHERE product_key = ?", (product_key,))
+            self._stats_cache = None
+            return (cur.rowcount or 0) > 0
+
+    def list_ignored_products(self, limit: int = 500) -> list[dict[str, Any]]:
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT * FROM ignored_products ORDER BY created_at DESC LIMIT ?"
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, (limit,)).fetchall()]
+        return [dict(r) for r in conn.execute(sql, (limit,)).fetchall()]
 
     # ---------- Alerts ----------
+    def _should_suppress_locked(
+        self, product_key: str, alert_type: str, current_price: float, cooldown_hours: int
+    ) -> bool:
+        if self._conn.execute("SELECT 1 FROM ignored_products WHERE product_key = ?", (product_key,)).fetchone():
+            return True
+        safe_cd = max(0, min(int(cooldown_hours), 720))
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=safe_cd)).isoformat(timespec="seconds")
+        row = self._conn.execute(
+            "SELECT price, created_at FROM alerts WHERE product_key = ? AND alert_type = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (product_key, alert_type),
+        ).fetchone()
+        if not row:
+            return False
+        last_price = float(row["price"])
+        last_time = str(row["created_at"])
+        if current_price <= last_price * 0.95:
+            return False
+        # Suppress unchanged-price re-alerts across ALL automated alert types (incl. historical_drop & price_error!)
+        if (
+            alert_type in ("list_discount", "market_outlier", "spec_outlier", "digit_error", "csi_deal", "historical_drop", "price_error")
+            and abs(current_price - last_price) < 1.0
+        ):
+            return True
+        return last_time >= cutoff
+
     def should_suppress_alert(
         self, product_key: str, alert_type: str, current_price: float, cooldown_hours: int
     ) -> bool:
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=cooldown_hours)).isoformat(timespec="seconds")
         with self._lock:
-            row = self._conn.execute(
-                "SELECT price, created_at FROM alerts WHERE product_key = ? AND alert_type = ? "
-                "ORDER BY id DESC LIMIT 1",
-                (product_key, alert_type),
-            ).fetchone()
-            if not row:
-                return False
-            last_price = float(row["price"])
-            last_time = str(row["created_at"])
-            if current_price <= last_price * 0.95:
-                return False
-            if alert_type in ("list_discount", "market_outlier", "spec_outlier", "digit_error") and abs(current_price - last_price) < 1.0:
-                return True
-            return last_time >= cutoff
+            return self._should_suppress_locked(product_key, alert_type, current_price, cooldown_hours)
+
+    def _insert_alert_locked(self, cand: AlertCandidate, now: str) -> dict[str, Any]:
+        cur = self._conn.execute(
+            """
+            INSERT INTO alerts (
+                product_key, store_id, store_name, title, url, image_url,
+                seller_name, is_official_seller, alert_type, severity, score,
+                price, reference_price, drop_pct, reason, max_csi, csi_value, cart_url,
+                error_tag, liquidity, fulfillment_tier, margin_ars, stock_qty, rule_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cand.product_key, cand.store_id, cand.store_name, cand.title, cand.url,
+                cand.image_url, cand.seller_name, 1 if cand.is_official_seller else 0,
+                cand.alert_type, cand.severity, int(cand.score), cand.price,
+                cand.reference_price, cand.drop_pct, cand.reason, int(cand.max_csi or 0),
+                float(cand.csi_value or 0.0), cand.cart_url, cand.error_tag, cand.liquidity,
+                cand.fulfillment_tier or "media", float(cand.margin_ars or 0.0),
+                cand.stock_qty, cand.rule_id, now,
+            ),
+        )
+        row = self._conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
 
     def create_alert(self, cand: AlertCandidate) -> dict[str, Any]:
         now = utcnow_iso()
         with self._lock:
-            cur = self._conn.execute(
-                """
-                INSERT INTO alerts (
-                    product_key, store_id, store_name, title, url, image_url,
-                    seller_name, is_official_seller, alert_type, severity, score,
-                    price, reference_price, drop_pct, reason, max_csi, csi_value, cart_url,
-                    error_tag, liquidity, margin_ars, stock_qty, rule_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    cand.product_key,
-                    cand.store_id,
-                    cand.store_name,
-                    cand.title,
-                    cand.url,
-                    cand.image_url,
-                    cand.seller_name,
-                    1 if cand.is_official_seller else 0,
-                    cand.alert_type,
-                    cand.severity,
-                    int(cand.score),
-                    cand.price,
-                    cand.reference_price,
-                    cand.drop_pct,
-                    cand.reason,
-                    int(cand.max_csi or 0),
-                    float(cand.csi_value or 0.0),
-                    cand.cart_url,
-                    cand.error_tag,
-                    cand.liquidity,
-                    float(cand.margin_ars or 0.0),
-                    cand.stock_qty,
-                    cand.rule_id,
-                    now,
-                ),
-            )
-            self._conn.commit()
-            row = self._conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone()
-            return dict(row)
+            with self._conn:
+                record = self._insert_alert_locked(cand, now)
+            self._stats_cache = None
+            return record
+
+    def create_alert_if_not_suppressed(
+        self, cand: AlertCandidate, cooldown_hours: int
+    ) -> dict[str, Any] | None:
+        now = utcnow_iso()
+        with self._lock:
+            if self._should_suppress_locked(cand.product_key, cand.alert_type, cand.price, cooldown_hours):
+                return None
+            with self._conn:
+                record = self._insert_alert_locked(cand, now)
+            self._stats_cache = None
+            return record
 
     def list_alerts(
         self,
@@ -711,79 +1589,139 @@ class Database:
             params.append(store_id)
         where = " AND ".join(clauses)
         order = "score DESC, id DESC" if sort_by == "score" else "id DESC"
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM alerts WHERE {where} ORDER BY {order} LIMIT ?",
-                [*params, limit],
-            ).fetchall()
-            return [dict(r) for r in rows]
+        safe_limit = max(1, min(int(limit), 500))
+        sql = f"SELECT * FROM alerts WHERE {where} ORDER BY {order} LIMIT ?"
+        conn, lock_needed = self._get_read_conn()
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, [*params, safe_limit]).fetchall()]
+        return [dict(r) for r in conn.execute(sql, [*params, safe_limit]).fetchall()]
 
-    def ack_alert(self, alert_id: int) -> None:
+    def ack_alert(self, alert_id: int) -> bool:
         with self._lock:
-            self._conn.execute("UPDATE alerts SET acknowledged = 1 WHERE id = ?", (alert_id,))
-            self._conn.commit()
+            with self._conn:
+                cur = self._conn.execute("UPDATE alerts SET acknowledged = 1 WHERE id = ?", (alert_id,))
+            self._stats_cache = None
+            return (cur.rowcount or 0) > 0
 
-    def ack_all_alerts(self) -> None:
+    def ack_all_alerts(self) -> int:
         with self._lock:
-            self._conn.execute("UPDATE alerts SET acknowledged = 1 WHERE acknowledged = 0")
-            self._conn.commit()
+            with self._conn:
+                cur = self._conn.execute("UPDATE alerts SET acknowledged = 1 WHERE acknowledged = 0")
+            self._stats_cache = None
+            return int(cur.rowcount or 0)
+
+    def delete_alert(self, alert_id: int) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM alerts WHERE id = ?", (alert_id,))
+            self._stats_cache = None
+            return (cur.rowcount or 0) > 0
 
     # ---------- Watch Rules ----------
     def list_watch_rules(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM watch_rules ORDER BY id DESC").fetchall()
-            return [dict(r) for r in rows]
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT * FROM watch_rules ORDER BY id DESC"
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql).fetchall()]
+        return [dict(r) for r in conn.execute(sql).fetchall()]
 
     def create_watch_rule(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = utcnow_iso()
         with self._lock:
-            cur = self._conn.execute(
-                """
-                INSERT INTO watch_rules (
-                    name, rule_type, keyword, exclude_keywords, target_url,
-                    store_id, max_price, max_price_usd, min_drop_pct, enabled, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    payload["name"].strip(),
-                    payload.get("rule_type", "keyword"),
-                    payload.get("keyword", "").strip(),
-                    payload.get("exclude_keywords", "").strip(),
-                    payload.get("target_url", "").strip(),
-                    payload.get("store_id", "").strip(),
-                    payload.get("max_price"),
-                    payload.get("max_price_usd"),
-                    float(payload.get("min_drop_pct") or 25.0),
-                    1 if payload.get("enabled", True) else 0,
-                    now,
-                ),
-            )
-            self._conn.commit()
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO watch_rules (
+                        name, rule_type, keyword, exclude_keywords, target_url,
+                        store_id, max_price, max_price_usd, min_drop_pct, enabled, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(payload["name"]).strip(),
+                        str(payload.get("rule_type") or "keyword"),
+                        str(payload.get("keyword") or "").strip(),
+                        str(payload.get("exclude_keywords") or "").strip(),
+                        str(payload.get("target_url") or "").strip(),
+                        str(payload.get("store_id") or "").strip(),
+                        payload.get("max_price"),
+                        payload.get("max_price_usd"),
+                        float(payload.get("min_drop_pct") or 25.0),
+                        1 if payload.get("enabled", True) else 0,
+                        now,
+                    ),
+                )
             row = self._conn.execute("SELECT * FROM watch_rules WHERE id = ?", (cur.lastrowid,)).fetchone()
+            self._stats_cache = None
             return dict(row)
 
-    def delete_watch_rule(self, rule_id: int) -> None:
+    def create_watch_rules_batch(self, payloads: list[dict[str, Any]]) -> int:
+        if not payloads:
+            return 0
+        now = utcnow_iso()
         with self._lock:
-            self._conn.execute("DELETE FROM watch_rules WHERE id = ?", (rule_id,))
-            self._conn.commit()
+            with self._conn:
+                for payload in payloads:
+                    self._conn.execute(
+                        """
+                        INSERT INTO watch_rules (
+                            name, rule_type, keyword, exclude_keywords, target_url,
+                            store_id, max_price, max_price_usd, min_drop_pct, enabled, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(payload["name"]).strip(),
+                            str(payload.get("rule_type") or "keyword"),
+                            str(payload.get("keyword") or "").strip(),
+                            str(payload.get("exclude_keywords") or "").strip(),
+                            str(payload.get("target_url") or "").strip(),
+                            str(payload.get("store_id") or "").strip(),
+                            payload.get("max_price"),
+                            payload.get("max_price_usd"),
+                            float(payload.get("min_drop_pct") or 25.0),
+                            1 if payload.get("enabled", True) else 0,
+                            now,
+                        ),
+                    )
+            self._stats_cache = None
+        return len(payloads)
+
+    def delete_watch_rule(self, rule_id: int) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM watch_rules WHERE id = ?", (rule_id,))
+            self._stats_cache = None
+            return (cur.rowcount or 0) > 0
 
     def toggle_watch_rule(self, rule_id: int, enabled: bool) -> dict[str, Any] | None:
         with self._lock:
-            self._conn.execute(
-                "UPDATE watch_rules SET enabled = ? WHERE id = ?", (1 if enabled else 0, rule_id)
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE watch_rules SET enabled = ? WHERE id = ?", (1 if enabled else 0, rule_id)
+                )
             row = self._conn.execute("SELECT * FROM watch_rules WHERE id = ?", (rule_id,)).fetchone()
+            self._stats_cache = None
             return dict(row) if row else None
 
     # ---------- Scan Runs & Stats ----------
+    def mark_aborted_scan_runs(self) -> int:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE scan_runs SET status = 'aborted', finished_at = ?, "
+                    "error_message = 'Interrumpido por reinicio' WHERE status = 'running'",
+                    (utcnow_iso(),),
+                )
+            return int(cur.rowcount or 0)
+
     def start_scan_run(self, store_id: str, store_name: str) -> int:
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO scan_runs (store_id, store_name, started_at, status) VALUES (?, ?, ?, ?)",
-                (store_id, store_name, utcnow_iso(), "running"),
-            )
-            self._conn.commit()
+            with self._conn:
+                cur = self._conn.execute(
+                    "INSERT INTO scan_runs (store_id, store_name, started_at, status) VALUES (?, ?, ?, ?)",
+                    (store_id, store_name, utcnow_iso(), "running"),
+                )
             return int(cur.lastrowid)
 
     def finish_scan_run(
@@ -797,45 +1735,60 @@ class Database:
         error_message: str = "",
     ) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE scan_runs
-                SET finished_at = ?, status = ?, products_seen = ?, alerts_created = ?,
-                    duration_ms = ?, error_message = ?
-                WHERE id = ?
-                """,
-                (utcnow_iso(), status, products_seen, alerts_created, int(duration_ms), error_message[:500], run_id),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE scan_runs
+                    SET finished_at = ?, status = ?, products_seen = ?, alerts_created = ?,
+                        duration_ms = ?, error_message = ?
+                    WHERE id = ?
+                    """,
+                    (utcnow_iso(), status, products_seen, alerts_created, int(duration_ms), error_message[:500], run_id),
+                )
 
     def get_dashboard_stats(self) -> dict[str, Any]:
-        with self._lock:
-            total_products = self._conn.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"]
-            in_stock = self._conn.execute("SELECT COUNT(*) AS c FROM products WHERE in_stock = 1").fetchone()["c"]
-            unacked_alerts = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM alerts WHERE acknowledged = 0"
-            ).fetchone()["c"]
-            critical_alerts = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM alerts WHERE acknowledged = 0 AND severity = 'critical'"
-            ).fetchone()["c"]
-            rules_count = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM watch_rules WHERE enabled = 1"
-            ).fetchone()["c"]
-            recent_drops = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM price_changes WHERE change_pct <= -5.0"
-            ).fetchone()["c"]
+        now = time.monotonic()
+        if self._stats_cache is not None and (now - self._stats_cache[0]) < 5.0:
+            return self._stats_cache[1]
 
-            per_store = self._conn.execute(
+        cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
+        conn, lock_needed = self._get_read_conn()
+
+        def _query() -> dict[str, Any]:
+            # Single pass over products table via GROUP BY store_id (replaces 4 separate full scans!)
+            per_store_rows = conn.execute(
                 """
-                SELECT store_id, COUNT(*) AS products_count,
+                SELECT store_id,
+                       COUNT(*) AS products_count,
                        SUM(CASE WHEN in_stock = 1 THEN 1 ELSE 0 END) AS in_stock_count,
+                       SUM(CASE WHEN in_stock = 1 AND ean != '' THEN 1 ELSE 0 END) AS ean_count,
                        MAX(last_seen_at) AS last_seen_at
                 FROM products
                 GROUP BY store_id
                 """
             ).fetchall()
+            total_products = 0
+            in_stock = 0
+            ean_products = 0
+            store_counts: dict[str, dict[str, Any]] = {}
+            for r in per_store_rows:
+                d = dict(r)
+                total_products += int(d["products_count"] or 0)
+                in_stock += int(d["in_stock_count"] or 0)
+                ean_products += int(d["ean_count"] or 0)
+                store_counts[d["store_id"]] = d
 
-            last_scans = self._conn.execute(
+            unacked_alerts = conn.execute("SELECT COUNT(*) AS c FROM alerts WHERE acknowledged = 0").fetchone()["c"]
+            critical_alerts = conn.execute(
+                "SELECT COUNT(*) AS c FROM alerts WHERE acknowledged = 0 AND severity = 'critical'"
+            ).fetchone()["c"]
+            rules_count = conn.execute("SELECT COUNT(*) AS c FROM watch_rules WHERE enabled = 1").fetchone()["c"]
+            recent_drops = conn.execute(
+                "SELECT COUNT(*) AS c FROM price_changes WHERE change_pct <= -5.0 AND recorded_at >= ?",
+                (cutoff_24h,),
+            ).fetchone()["c"]
+            ignored_count = conn.execute("SELECT COUNT(*) AS c FROM ignored_products").fetchone()["c"]
+            last_scans = conn.execute(
                 """
                 SELECT s.* FROM scan_runs s
                 INNER JOIN (
@@ -844,13 +1797,23 @@ class Database:
                 """
             ).fetchall()
 
-        return {
-            "total_products": total_products,
-            "in_stock_products": in_stock,
-            "unacked_alerts": unacked_alerts,
-            "critical_alerts": critical_alerts,
-            "active_rules": rules_count,
-            "recent_drops": recent_drops,
-            "store_counts": {r["store_id"]: dict(r) for r in per_store},
-            "last_scans": {r["store_id"]: dict(r) for r in last_scans},
-        }
+            return {
+                "total_products": total_products,
+                "in_stock_products": in_stock,
+                "unacked_alerts": unacked_alerts,
+                "critical_alerts": critical_alerts,
+                "active_rules": rules_count,
+                "recent_drops": recent_drops,
+                "ean_products": ean_products,
+                "ignored_count": ignored_count,
+                "store_counts": store_counts,
+                "last_scans": {r["store_id"]: dict(r) for r in last_scans},
+            }
+
+        if lock_needed:
+            with self._lock:
+                res = _query()
+        else:
+            res = _query()
+        self._stats_cache = (now, res)
+        return res

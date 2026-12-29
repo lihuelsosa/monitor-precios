@@ -3,17 +3,41 @@ const state = {
   categoryGroup: "",
   browserSound: true,
   stores: [],
+  storesSig: "",
   runtime: {},
   fx: { active_rate: 1665, active_source: "bolsa", mep: 1665, blue: 1680, oficial: 1655 },
   settings: {},
+  settingsLoaded: false,
   explorerTimer: null,
+  explorerOffset: 0,
+  explorerLimit: 120,
+  explorerTotal: 0,
+  modalReqId: 0,
+  sseRetryMs: 2000,
+  sseReloadTimer: null,
+  controllers: {},
 };
+
+let _sharedAudioCtx = null;
+const SECRET_KEYS = [
+  "telegram_bot_token",
+  "discord_webhook_url",
+  "ml_client_secret",
+  "ml_access_token",
+  "ml_refresh_token",
+];
+
+function getCsrfToken() {
+  const m = document.cookie.match(/(?:^|;\s*)monitor_csrf=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : "";
+}
 
 const ALERT_LABELS = {
   spec_outlier: "Error fuera de escala",
   digit_error: "Posible falta de ceros",
   price_error: "Posible error de precio",
   market_outlier: "Anomalía de mercado",
+  csi_deal: "Cuotas sin interés ganadoras",
   historical_drop: "Caída histórica fuerte",
   watchlist_hit: "Objetivo alcanzado",
   list_discount: "Descuento extremo vs. lista",
@@ -62,6 +86,34 @@ const WATCH_PRESETS = {
     max_price: "",
     max_price_usd: 180,
   },
+  synth: {
+    name: "Sintetizadores y Modular",
+    keyword: "sintetizador, minilogue, monologue, microfreak, minifreak, minibrute, behringer td-3, behringer crave, behringer neutron, behringer pro-800, behringer deepmind, moog, sequential, prophet, hydrasynth, eurorack",
+    exclude: "funda, estuche, cable, soporte, atril, software, licencia, vsti, manual",
+    max_price: "",
+    max_price_usd: 450,
+  },
+  drums: {
+    name: "Máquinas de Ritmo y Samplers",
+    keyword: "caja de ritmo, maquina de ritmo, drum machine, groovebox, sampler, tr-8s, tr-6s, sp-404, volca drum, volca beats, volca sample, digitakt, syntakt, drumbrute, rd-8, rd-9, mpc one, mpc live, circuit rhythm, electribe",
+    exclude: "funda, estuche, cable, soporte, parche, palillo, baqueta, bombo",
+    max_price: "",
+    max_price_usd: 420,
+  },
+  midi: {
+    name: "Controladores MIDI, DJ y Estudio",
+    keyword: "controlador midi, keystep, beatstep, minilab, keylab, launchpad, launchkey, mpk mini, ableton push, scarlett, volt, audient, ddj-flx, monitor de estudio",
+    exclude: "cable, funda, estuche, soporte, atril, software, licencia",
+    max_price: "",
+    max_price_usd: 220,
+  },
+  pedal: {
+    name: "Pedales de Guitarra y Multiefectos",
+    keyword: "strymon, boss dd, boss rv, boss rc, boss ds-1, boss bd-2, boss ce-2, big muff, carbon copy, hx stomp, helix, pod go, valeton gp-200, nux mg-30, walrus, eventide, ehx, mxr, cry baby, tubescreamer, looper, reverb, delay, overdrive, fuzz",
+    exclude: "bombo, sustain, hi-hat, hi hat, cable, fuente, funda, estuche, atril, soporte",
+    max_price: "",
+    max_price_usd: 180,
+  },
 };
 
 function fmtARS(val) {
@@ -89,7 +141,7 @@ function fmtCSI(maxCsi, csiVal, effPrice = 0, fullPrice = 0) {
 function fmtRelative(iso) {
   if (!iso) return "Sin datos";
   const dt = new Date(iso);
-  if (isNaN(dt.getTime())) return iso;
+  if (isNaN(dt.getTime())) return esc(iso);
   const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
   if (diffSec < 60) return "hace segundos";
   const min = Math.floor(diffSec / 60);
@@ -104,7 +156,24 @@ function esc(str) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function safeUrl(raw, { blockLocalhost = false } = {}) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s, window.location.origin);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    if (blockLocalhost) {
+      const h = (u.hostname || "").toLowerCase();
+      if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h.endsWith(".local")) return "";
+    }
+    return u.href;
+  } catch (_) {
+    return "";
+  }
 }
 
 function mlSearchUrl(title) {
@@ -122,7 +191,15 @@ function mlSearchUrl(title) {
 function playBrowserChime(urgent) {
   if (!state.browserSound) return;
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!_sharedAudioCtx || _sharedAudioCtx.state === "closed") {
+      _sharedAudioCtx = new AC();
+    }
+    if (_sharedAudioCtx.state === "suspended") {
+      _sharedAudioCtx.resume().catch(() => {});
+    }
+    const ctx = _sharedAudioCtx;
     const notes = urgent ? [880, 1174, 1568] : [740, 987];
     notes.forEach((freq, i) => {
       const osc = ctx.createOscillator();
@@ -141,21 +218,38 @@ function playBrowserChime(urgent) {
 
 function showCornerToast(title, body, url, critical = false) {
   const stack = document.getElementById("toastStack");
+  if (!stack) return;
+  while (stack.children.length >= 5) {
+    stack.lastElementChild.remove();
+  }
+  const safe = safeUrl(url);
   const el = document.createElement("div");
   el.className = "toast-item" + (critical ? " critical" : "");
   el.innerHTML = `
     <div class="toast-title">${esc(title)}</div>
-    <div class="toast-body">${esc(body)}${url ? ` <a href="${esc(url)}" target="_blank" rel="noopener">Abrir</a>` : ""}</div>
+    <div class="toast-body">${esc(body)}${safe ? ` <a href="${esc(safe)}" target="_blank" rel="noopener">Abrir</a>` : ""}</div>
   `;
   stack.prepend(el);
   setTimeout(() => el.remove(), 9000);
 }
 
+function nextAbortSignal(key) {
+  if (state.controllers[key]) {
+    state.controllers[key].abort();
+  }
+  const ctrl = new AbortController();
+  state.controllers[key] = ctrl;
+  return ctrl.signal;
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
-  });
+  const method = (opts.method || "GET").toUpperCase();
+  const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  if (method !== "GET" && method !== "HEAD") {
+    const tok = getCsrfToken();
+    if (tok) headers["X-Monitor-Token"] = tok;
+  }
+  const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.detail || `Error HTTP ${res.status}`);
@@ -177,6 +271,7 @@ function switchTab(tab) {
     loadStatus();
     loadSettings();
     loadSniperRadar();
+    loadIgnoredProducts();
   }
 }
 
@@ -246,12 +341,16 @@ function renderRuntime(rt) {
     }
   }
   if (rt.opportunities_count !== undefined) {
-    document.getElementById("statOpps").textContent = Number(rt.opportunities_count).toLocaleString("es-AR");
-    document.getElementById("tabOppsCount").textContent = Number(rt.opportunities_count).toLocaleString("es-AR");
+    const totalOpps = Number(rt.opportunities_count || 0) + Number(rt.csi_deals_count || 0);
+    document.getElementById("statOpps").textContent = totalOpps.toLocaleString("es-AR");
+    document.getElementById("tabOppsCount").textContent = totalOpps.toLocaleString("es-AR");
   }
 }
 
 function populateStoreDropdowns(stores) {
+  const sig = stores.map((s) => `${s.id}:${s.name}`).join("|");
+  if (sig === state.storesSig) return;
+  state.storesSig = sig;
   const targets = ["alertStoreFilter", "oppStore", "chgStore", "expStore", "ruleStore"];
   targets.forEach((id) => {
     const sel = document.getElementById(id);
@@ -266,6 +365,10 @@ function populateStoreDropdowns(stores) {
 
 function renderStoresTable(stores) {
   const tbody = document.getElementById("storesTableBody");
+  if (!tbody) return;
+  if (state.tab !== "settings" && tbody.children.length > 0) return;
+  const activeEl = document.activeElement;
+  if (activeEl && tbody.contains(activeEl) && activeEl.classList.contains("store-toggle")) return;
   tbody.innerHTML = stores
     .map((s) => {
       const last = s.last_scan;
@@ -286,12 +389,19 @@ function renderStoresTable(stores) {
         statusHtml = `<span class="muted">Requiere token OAuth abajo</span>`;
       }
 
+      const tierLabel = s.fulfillment_tier === "alta"
+        ? `<span class="text-green">Alto</span>`
+        : s.fulfillment_tier === "baja"
+          ? `<span class="text-amber">Bajo</span>`
+          : `<span class="muted">Medio</span>`;
+
       return `
         <tr>
           <td>
             <input type="checkbox" class="store-toggle" data-store="${esc(s.id)}" ${s.enabled ? "checked" : ""}>
           </td>
           <td><strong>${esc(s.name)}</strong></td>
+          <td>${tierLabel}</td>
           <td class="muted">${esc(s.adapter.toUpperCase())}</td>
           <td class="num">${Number(s.products_count).toLocaleString("es-AR")}</td>
           <td class="num muted">${esc(latencyText)}</td>
@@ -307,21 +417,38 @@ function renderStoresTable(stores) {
   tbody.querySelectorAll(".store-toggle").forEach((chk) => {
     chk.addEventListener("change", async () => {
       const sid = chk.dataset.store;
-      await api("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({ enabled_stores: { [sid]: chk.checked } }),
-      });
-      loadStatus();
+      const desired = chk.checked;
+      try {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({ enabled_stores: { [sid]: desired } }),
+        });
+        loadStatus();
+      } catch (err) {
+        chk.checked = !desired;
+        showCornerToast("No se pudo actualizar tienda", err.message, "", true);
+      }
     });
   });
 
   tbody.querySelectorAll("[data-scan-store]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await api("/api/scan/now", {
-        method: "POST",
-        body: JSON.stringify({ store_id: btn.dataset.scanStore }),
-      });
-      showCornerToast("Escaneo iniciado", `Consultando ${btn.dataset.scanStore}...`);
+      const sid = btn.dataset.scanStore;
+      try {
+        const res = await api("/api/scan/now", {
+          method: "POST",
+          body: JSON.stringify({ store_id: sid }),
+        });
+        if (res.status === "already_running") {
+          showCornerToast("Escaneo ocupado", "Ya hay un escaneo en curso. Intentá en unos segundos.");
+        } else if (res.status === "paused") {
+          showCornerToast("Monitor en pausa", "Reanudá el monitor para escanear.");
+        } else {
+          showCornerToast("Escaneo iniciado", `Consultando ${sid}...`);
+        }
+      } catch (err) {
+        showCornerToast("No se pudo escanear", err.message, "", true);
+      }
     });
   });
 }
@@ -352,6 +479,7 @@ async function loadStatus() {
 
 // ---------- Alerts ----------
 async function loadAlerts() {
+  const signal = nextAbortSignal("alerts");
   const type = document.getElementById("alertTypeFilter").value;
   const store = document.getElementById("alertStoreFilter").value;
   const sort = document.getElementById("alertSortFilter").value;
@@ -363,7 +491,14 @@ async function loadAlerts() {
     only_unacked: String(unacked),
     limit: "120",
   });
-  const data = await api(`/api/alerts?${qs}`);
+  let data;
+  try {
+    data = await api(`/api/alerts?${qs}`, { signal });
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    showCornerToast("Error al cargar alertas", err.message, "", true);
+    return;
+  }
   const box = document.getElementById("alertsList");
 
   if (!data.items.length) {
@@ -379,23 +514,33 @@ async function loadAlerts() {
       const diagPart = a.error_tag ? `, ${a.error_tag}` : "";
       const marginPart = a.margin_ars > 0 ? `Ahorro estimado ${fmtARS(a.margin_ars)} (${fmtUSD(a.margin_ars)})` : "";
       const liqPart = a.liquidity ? `liquidez ${a.liquidity}` : "";
-      const quantLine = [marginPart, liqPart].filter(Boolean).join(", ");
+      const tierPart = a.fulfillment_tier === "alta"
+        ? "cumplimiento alto"
+        : a.fulfillment_tier === "baja"
+          ? "riesgo de cancelación alto"
+          : a.fulfillment_tier === "media"
+            ? "cumplimiento medio"
+            : "";
+      const quantLine = [marginPart, liqPart, tierPart].filter(Boolean).join(", ");
       const sellerPart = a.seller_name && a.seller_name.toLowerCase() !== a.store_name.toLowerCase()
         ? `, vendido por ${a.seller_name}`
         : "";
       const csiText = fmtCSI(a.max_csi, a.csi_value);
-      const imgHtml = a.image_url
-        ? `<img class="thumb" src="${esc(a.image_url)}" alt="" loading="lazy">`
+      const imgSrc = safeUrl(a.image_url, { blockLocalhost: true });
+      const imgHtml = imgSrc
+        ? `<img class="thumb" src="${esc(imgSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
         : `<div class="thumb-placeholder"></div>`;
-      const cartBtn = a.cart_url
-        ? `<a class="btn btn-sm" href="${esc(a.cart_url)}" target="_blank" rel="noopener">Al carrito</a>`
+      const prodUrl = safeUrl(a.url) || "#";
+      const cartUrl = safeUrl(a.cart_url);
+      const cartBtn = cartUrl
+        ? `<a class="btn btn-sm" href="${esc(cartUrl)}" target="_blank" rel="noopener">Al carrito</a>`
         : "";
       return `
         <article class="alert-row ${a.acknowledged ? "acked" : ""}">
           ${imgHtml}
           <div class="alert-body">
             <span class="alert-kicker ${kickerClass}">${esc(label)}${esc(diagPart)}${esc(scoreText)}</span>
-            <a class="alert-title" href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.title)}</a>
+            <a class="alert-title" title="${esc(a.title)}" href="${esc(prodUrl)}" target="_blank" rel="noopener">${esc(a.title)}</a>
             <div class="alert-meta">En ${esc(a.store_name)}${esc(sellerPart)}, ${fmtRelative(a.created_at)}</div>
             ${quantLine ? `<div class="alert-meta text-green">${esc(quantLine)}</div>` : ""}
             ${csiText ? `<span class="csi-text">${esc(csiText)}</span>` : ""}
@@ -409,9 +554,10 @@ async function loadAlerts() {
               <div class="drop-value">-${Number(a.drop_pct).toFixed(1)}%</div>
             </div>
             <div class="row-actions">
-              <a class="btn btn-primary btn-sm" href="${esc(a.url)}" target="_blank" rel="noopener">Abrir</a>
+              <a class="btn btn-primary btn-sm" href="${esc(prodUrl)}" target="_blank" rel="noopener">Abrir</a>
               ${cartBtn}
               <button class="btn btn-sm" data-compare="${esc(a.product_key)}">Comparar</button>
+              <button class="btn btn-sm btn-danger" data-ignore-key="${esc(a.product_key)}" data-ignore-title="${esc(a.title)}" data-ignore-store="${esc(a.store_name)}">Ignorar</button>
               ${a.acknowledged ? "" : `<button class="btn btn-sm" data-ack="${a.id}">Vista</button>`}
             </div>
           </div>
@@ -431,22 +577,66 @@ async function loadAlerts() {
   box.querySelectorAll("[data-compare]").forEach((btn) => {
     btn.addEventListener("click", () => openProductModal(btn.dataset.compare));
   });
+
+  bindIgnoreButtons(box, () => {
+    loadAlerts();
+    loadStatus();
+  });
+}
+
+async function ignoreProductSku(productKey, title = "", storeName = "", onDone = null) {
+  await api("/api/ignored", {
+    method: "POST",
+    body: JSON.stringify({
+      product_key: productKey,
+      title,
+      store_name: storeName,
+      reason: "Ignorado manualmente",
+    }),
+  });
+  showCornerToast("Producto ignorado", "No volverá a alertar ni aparecer en Oportunidades.");
+  if (onDone) onDone();
+}
+
+function bindIgnoreButtons(root, onDone) {
+  root.querySelectorAll("[data-ignore-key]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await ignoreProductSku(
+          btn.dataset.ignoreKey,
+          btn.dataset.ignoreTitle || "",
+          btn.dataset.ignoreStore || "",
+          onDone
+        );
+      } catch (err) {
+        showCornerToast("No se pudo ignorar", err.message, "", true);
+      }
+    });
+  });
 }
 
 // ---------- Opportunities Radar ----------
 async function loadOpportunities() {
+  const signal = nextAbortSignal("opportunities");
   const qs = new URLSearchParams({
     min_savings: document.getElementById("oppMinSavings").value,
     min_csi: document.getElementById("oppMinCsi").value,
     store_id: document.getElementById("oppStore").value,
+    category_class: document.getElementById("oppCategory").value,
+    sort_by: document.getElementById("oppSort").value,
     limit: "60",
   });
-  const data = await api(`/api/opportunities?${qs}`);
+  let data;
+  try {
+    data = await api(`/api/opportunities?${qs}`, { signal });
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    showCornerToast("Error al cargar oportunidades", err.message, "", true);
+    return;
+  }
   const deals = data.market_deals || [];
+  const csiDeals = data.csi_deals || [];
   const atls = data.all_time_lows || [];
-
-  document.getElementById("statOpps").textContent = String(deals.length);
-  document.getElementById("tabOppsCount").textContent = String(deals.length);
 
   const dealsBody = document.getElementById("oppDealsBody");
   if (!deals.length) {
@@ -454,22 +644,30 @@ async function loadOpportunities() {
   } else {
     dealsBody.innerHTML = deals
       .map((d) => {
-        const img = d.image_url ? `<img class="thumb-sm" src="${esc(d.image_url)}" alt="" loading="lazy">` : "";
-        const csi = fmtCSI(d.max_csi, d.csi_value);
-        const seller = d.seller_name && d.seller_name.toLowerCase() !== d.store_name.toLowerCase()
+        const imgSrc = safeUrl(d.image_url, { blockLocalhost: true });
+        const img = imgSrc ? `<img class="thumb-sm" src="${esc(imgSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : "";
+        const csi = fmtCSI(d.max_csi, d.csi_value, d.effective_price, d.current_price);
+        const sellerBase = d.seller_name && d.seller_name.toLowerCase() !== d.store_name.toLowerCase()
           ? `${d.store_name}, ${d.seller_name}`
           : d.store_name;
-        const cartBtn = d.cart_url
-          ? `<a class="btn btn-sm" href="${esc(d.cart_url)}" target="_blank" rel="noopener">Al carrito</a>`
+        const tierNote = d.fulfillment_tier === "alta" ? " (cumpl. alto)" : d.fulfillment_tier === "baja" ? " (riesgo cancel.)" : "";
+        const seller = `${sellerBase}${tierNote}`;
+        const dUrl = safeUrl(d.url) || "#";
+        const cUrl = safeUrl(d.cart_url);
+        const cartBtn = cUrl
+          ? `<a class="btn btn-sm" href="${esc(cUrl)}" target="_blank" rel="noopener">Al carrito</a>`
           : "";
+        const peerNote = d.match_kind === "ean"
+          ? `Cruce exacto por EAN contra ${d.peer_count} tienda${d.peer_count === 1 ? "" : "s"}`
+          : `Comparado contra ${d.peer_count} tiendas`;
         return `
           <tr>
             <td>
               <div class="prod-cell">
                 ${img}
                 <div>
-                  <a class="prod-title" href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.title)}</a>
-                  <span class="prod-sub">Comparado contra ${d.peer_count} tiendas</span>
+                  <a class="prod-title" href="${esc(dUrl)}" target="_blank" rel="noopener">${esc(d.title)}</a>
+                  <span class="prod-sub">${esc(peerNote)}</span>
                 </div>
               </div>
             </td>
@@ -489,12 +687,69 @@ async function loadOpportunities() {
             <td class="actions-col">
               <button class="btn btn-sm" data-compare="${esc(d.product_key)}">Comparar</button>
               ${cartBtn}
-              <a class="btn btn-primary btn-sm" href="${esc(d.url)}" target="_blank" rel="noopener">Abrir</a>
+              <a class="btn btn-primary btn-sm" href="${esc(dUrl)}" target="_blank" rel="noopener">Abrir</a>
+              <button class="btn btn-sm btn-danger" data-ignore-key="${esc(d.product_key)}" data-ignore-title="${esc(d.title)}" data-ignore-store="${esc(d.store_name)}">Ignorar</button>
             </td>
           </tr>
         `;
       })
       .join("");
+  }
+
+  const csiBody = document.getElementById("oppCsiBody");
+  if (csiBody) {
+    if (!csiDeals.length) {
+      csiBody.innerHTML = `<tr><td colspan="7" class="empty-state">Todavía no hay compras ganadoras por cuotas sin interés con este filtro.</td></tr>`;
+    } else {
+      csiBody.innerHTML = csiDeals
+        .map((d) => {
+          const imgSrc = safeUrl(d.image_url, { blockLocalhost: true });
+          const img = imgSrc ? `<img class="thumb-sm" src="${esc(imgSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : "";
+          const csi = `${d.max_csi} CSI de ${fmtARS(d.csi_value)}`;
+          const dUrl = safeUrl(d.url) || "#";
+          const cUrl = safeUrl(d.cart_url);
+          const cartBtn = cUrl
+            ? `<a class="btn btn-sm" href="${esc(cUrl)}" target="_blank" rel="noopener">Al carrito</a>`
+            : "";
+          const peerNote = d.match_kind === "ean"
+            ? `EAN exacto vs. ${d.peer_count} tienda${d.peer_count === 1 ? "" : "s"}`
+            : `Vs. ${d.peer_count} tiendas`;
+          return `
+            <tr>
+              <td>
+                <div class="prod-cell">
+                  ${img}
+                  <div>
+                    <a class="prod-title" href="${esc(dUrl)}" target="_blank" rel="noopener">${esc(d.title)}</a>
+                    <span class="prod-sub">${esc(peerNote)}</span>
+                  </div>
+                </div>
+              </td>
+              <td>
+                <span class="muted">${esc(d.store_name)}</span>
+                <span class="csi-text">${esc(csi)}</span>
+              </td>
+              <td class="num muted">${fmtARS(d.current_price)}</td>
+              <td class="num">
+                <strong>${fmtARS(d.effective_price)}</strong>
+                <span class="price-usd">${fmtUSD(d.effective_price)}</span>
+              </td>
+              <td class="num muted">${fmtARS(d.market_median)}</td>
+              <td class="num">
+                <span class="text-green">-${Number(d.effective_savings_pct).toFixed(1)}%</span>
+                <span class="price-usd">ahorro ${fmtARS(d.effective_savings_ars)}</span>
+              </td>
+              <td class="actions-col">
+                <button class="btn btn-sm" data-compare="${esc(d.product_key)}">Comparar</button>
+                ${cartBtn}
+                <a class="btn btn-primary btn-sm" href="${esc(dUrl)}" target="_blank" rel="noopener">Abrir</a>
+                <button class="btn btn-sm btn-danger" data-ignore-key="${esc(d.product_key)}" data-ignore-title="${esc(d.title)}" data-ignore-store="${esc(d.store_name)}">Ignorar</button>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
   }
 
   const atlBody = document.getElementById("oppAtlBody");
@@ -503,15 +758,17 @@ async function loadOpportunities() {
   } else {
     atlBody.innerHTML = atls
       .map((p) => {
-        const img = p.image_url ? `<img class="thumb-sm" src="${esc(p.image_url)}" alt="" loading="lazy">` : "";
+        const imgSrc = safeUrl(p.image_url, { blockLocalhost: true });
+        const img = imgSrc ? `<img class="thumb-sm" src="${esc(imgSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : "";
         const csi = fmtCSI(p.max_csi, p.csi_value);
+        const pUrl = safeUrl(p.url) || "#";
         return `
           <tr>
             <td>
               <div class="prod-cell">
                 ${img}
                 <div>
-                  <a class="prod-title" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>
+                  <a class="prod-title" href="${esc(pUrl)}" target="_blank" rel="noopener">${esc(p.title)}</a>
                   <span class="prod-sub">${p.observations} mediciones registradas</span>
                 </div>
               </div>
@@ -528,7 +785,7 @@ async function loadOpportunities() {
             <td class="num"><span class="text-green">-${Number(p.drop_from_median_pct).toFixed(1)}%</span></td>
             <td class="actions-col">
               <button class="btn btn-sm" data-compare="${esc(p.product_key)}">Comparar</button>
-              <a class="btn btn-sm" href="${esc(p.url)}" target="_blank" rel="noopener">Abrir</a>
+              <a class="btn btn-sm" href="${esc(pUrl)}" target="_blank" rel="noopener">Abrir</a>
             </td>
           </tr>
         `;
@@ -539,17 +796,29 @@ async function loadOpportunities() {
   document.querySelectorAll("#panel-opportunities [data-compare]").forEach((btn) => {
     btn.addEventListener("click", () => openProductModal(btn.dataset.compare));
   });
+  bindIgnoreButtons(document.getElementById("panel-opportunities"), () => {
+    loadOpportunities();
+    loadStatus();
+  });
 }
 
 // ---------- Live Changes Radar ----------
 async function loadChanges() {
+  const signal = nextAbortSignal("changes");
   const qs = new URLSearchParams({
     direction: document.getElementById("chgDirection").value,
     min_pct: document.getElementById("chgMinPct").value,
     store_id: document.getElementById("chgStore").value,
     limit: "100",
   });
-  const data = await api(`/api/changes?${qs}`);
+  let data;
+  try {
+    data = await api(`/api/changes?${qs}`, { signal });
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    showCornerToast("Error al cargar cambios", err.message, "", true);
+    return;
+  }
   const tbody = document.getElementById("changesBody");
 
   if (!data.items.length) {
@@ -562,7 +831,9 @@ async function loadChanges() {
       const isDrop = Number(c.change_pct) < 0;
       const pctCls = isDrop ? "text-green" : "text-red";
       const sign = isDrop ? "" : "+";
-      const img = c.image_url ? `<img class="thumb-sm" src="${esc(c.image_url)}" alt="" loading="lazy">` : "";
+      const imgSrc = safeUrl(c.image_url, { blockLocalhost: true });
+      const img = imgSrc ? `<img class="thumb-sm" src="${esc(imgSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : "";
+      const cUrl = safeUrl(c.url) || "#";
       const seller = c.seller_name && c.seller_name.toLowerCase() !== c.store_name.toLowerCase()
         ? `${c.store_name}, ${c.seller_name}`
         : c.store_name;
@@ -571,7 +842,7 @@ async function loadChanges() {
           <td>
             <div class="prod-cell">
               ${img}
-              <a class="prod-title" href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.title)}</a>
+              <a class="prod-title" href="${esc(cUrl)}" target="_blank" rel="noopener">${esc(c.title)}</a>
             </div>
           </td>
           <td class="muted">${esc(seller)}, ${fmtRelative(c.recorded_at)}</td>
@@ -580,7 +851,7 @@ async function loadChanges() {
           <td class="num"><span class="${pctCls}">${sign}${Number(c.change_pct).toFixed(1)}%</span></td>
           <td class="actions-col">
             <button class="btn btn-sm" data-compare="${esc(c.product_key)}">Comparar</button>
-            <a class="btn btn-sm" href="${esc(c.url)}" target="_blank" rel="noopener">Abrir</a>
+            <a class="btn btn-sm" href="${esc(cUrl)}" target="_blank" rel="noopener">Abrir</a>
           </td>
         </tr>
       `;
@@ -604,22 +875,46 @@ function buildExplorerQuery() {
     only_in_stock: String(document.getElementById("expInStock").checked),
     official_only: String(document.getElementById("expOfficialOnly").checked),
     only_all_time_low: String(document.getElementById("expAtlOnly").checked),
-    limit: "120",
+    limit: String(state.explorerLimit),
+    offset: String(state.explorerOffset),
   });
 }
 
 document.querySelectorAll("#categoryBar .cat-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     state.categoryGroup = btn.dataset.cat;
+    state.explorerOffset = 0;
     document.querySelectorAll("#categoryBar .cat-btn").forEach((b) => b.classList.toggle("active", b === btn));
     loadExplorer();
   });
 });
 
 async function loadExplorer() {
+  const signal = nextAbortSignal("explorer");
   const qs = buildExplorerQuery();
-  const data = await api(`/api/products?${qs}`);
-  document.getElementById("explorerMeta").textContent = `Mostrando ${data.items.length} de ${Number(data.total).toLocaleString("es-AR")} productos`;
+  let data;
+  try {
+    data = await api(`/api/products?${qs}`, { signal });
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    showCornerToast("Error al explorar productos", err.message, "", true);
+    return;
+  }
+  state.explorerTotal = Number(data.total || 0);
+  const start = state.explorerTotal === 0 ? 0 : state.explorerOffset + 1;
+  const end = state.explorerOffset + data.items.length;
+  document.getElementById("explorerMeta").textContent =
+    `Mostrando ${start.toLocaleString("es-AR")}–${end.toLocaleString("es-AR")} de ${state.explorerTotal.toLocaleString("es-AR")} productos`;
+
+  const pager = document.getElementById("explorerPager");
+  if (pager) {
+    const pages = Math.max(1, Math.ceil(state.explorerTotal / state.explorerLimit));
+    const curPage = Math.floor(state.explorerOffset / state.explorerLimit) + 1;
+    pager.hidden = pages <= 1;
+    document.getElementById("expPageInfo").textContent = `Página ${curPage} de ${pages}`;
+    document.getElementById("expPrevPage").disabled = state.explorerOffset <= 0;
+    document.getElementById("expNextPage").disabled = end >= state.explorerTotal || state.explorerOffset + state.explorerLimit > 10000;
+  }
 
   const tbody = document.getElementById("explorerBody");
   if (!data.items.length) {
@@ -635,9 +930,11 @@ async function loadExplorer() {
         : p.list_discount_pct > 0
           ? `<span class="text-green">-${Number(p.list_discount_pct).toFixed(1)}% lista</span>`
           : `<span class="muted">Sin baja</span>`;
-      const img = p.image_url
-        ? `<img class="thumb-sm" src="${esc(p.image_url)}" alt="" loading="lazy">`
+      const imgSrc = safeUrl(p.image_url, { blockLocalhost: true });
+      const img = imgSrc
+        ? `<img class="thumb-sm" src="${esc(imgSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
         : "";
+      const pUrl = safeUrl(p.url) || "#";
       const sellerInfo = p.seller_name && p.seller_name.toLowerCase() !== p.store_name.toLowerCase()
         ? `${p.store_name}, ${p.seller_name}`
         : p.store_name;
@@ -651,7 +948,7 @@ async function loadExplorer() {
               ${img}
               <div>
                 ${atlTag}
-                <a class="prod-title" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>
+                <a class="prod-title" href="${esc(pUrl)}" target="_blank" rel="noopener">${esc(p.title)}</a>
                 <span class="prod-sub">${esc(catText)}</span>
               </div>
             </div>
@@ -669,7 +966,7 @@ async function loadExplorer() {
           <td class="actions-col">
             <button class="btn btn-sm" data-follow="${esc(p.product_key)}">Seguir</button>
             <button class="btn btn-sm" data-compare="${esc(p.product_key)}">Comparar</button>
-            <a class="btn btn-sm" href="${esc(p.url)}" target="_blank" rel="noopener">Ver</a>
+            <a class="btn btn-sm" href="${esc(pUrl)}" target="_blank" rel="noopener">Ver</a>
           </td>
         </tr>
       `;
@@ -704,7 +1001,13 @@ document.getElementById("btnExportCsv").addEventListener("click", () => {
 
 // ---------- Watch Rules & Backup ----------
 async function loadWatchRules() {
-  const data = await api("/api/watch-rules");
+  let data;
+  try {
+    data = await api("/api/watch-rules");
+  } catch (err) {
+    showCornerToast("Error al cargar reglas", err.message, "", true);
+    return;
+  }
   const list = document.getElementById("rulesList");
   if (!data.items.length) {
     list.innerHTML = `<div class="empty-state">Todavía no creaste reglas. Usá una plantilla rápida arriba, agregá palabras clave o pegá una URL exacta para que te avise al instante cuando baje.</div>`;
@@ -739,19 +1042,34 @@ async function loadWatchRules() {
 
   list.querySelectorAll("[data-toggle-rule]").forEach((chk) => {
     chk.addEventListener("change", async () => {
-      await api(`/api/watch-rules/${chk.dataset.toggleRule}`, {
-        method: "PATCH",
-        body: JSON.stringify({ enabled: chk.checked }),
-      });
-      loadStatus();
+      const desired = chk.checked;
+      chk.disabled = true;
+      try {
+        await api(`/api/watch-rules/${chk.dataset.toggleRule}`, {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: desired }),
+        });
+        loadStatus();
+      } catch (err) {
+        chk.checked = !desired;
+        showCornerToast("No se pudo actualizar la regla", err.message, "", true);
+      } finally {
+        chk.disabled = false;
+      }
     });
   });
 
   list.querySelectorAll("[data-del-rule]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await api(`/api/watch-rules/${btn.dataset.delRule}`, { method: "DELETE" });
-      loadWatchRules();
-      loadStatus();
+      btn.disabled = true;
+      try {
+        await api(`/api/watch-rules/${btn.dataset.delRule}`, { method: "DELETE" });
+        loadWatchRules();
+        loadStatus();
+      } catch (err) {
+        btn.disabled = false;
+        showCornerToast("No se pudo borrar la regla", err.message, "", true);
+      }
     });
   });
 }
@@ -874,9 +1192,69 @@ async function loadSniperRadar() {
   } catch (_) {}
 }
 
+async function loadIgnoredProducts() {
+  const tbody = document.getElementById("ignoredTableBody");
+  if (!tbody) return;
+  try {
+    const data = await api("/api/ignored");
+    const list = data.items || [];
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No tenés productos ignorados todavía.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list
+      .map(
+        (item) => `
+          <tr>
+            <td><strong>${esc(item.title || item.product_key)}</strong></td>
+            <td class="muted">${esc(item.store_name || "-")}</td>
+            <td class="muted">${esc(item.reason || "Falso positivo")}</td>
+            <td class="muted">${fmtRelative(item.created_at)}</td>
+            <td class="actions-col">
+              <button type="button" class="btn btn-sm" data-unignore="${esc(item.product_key)}">Restaurar</button>
+            </td>
+          </tr>
+        `
+      )
+      .join("");
+    tbody.querySelectorAll("[data-unignore]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/ignored/${encodeURIComponent(btn.dataset.unignore)}`, { method: "DELETE" });
+        loadIgnoredProducts();
+        loadStatus();
+        showCornerToast("Producto restaurado", "Volverá a evaluarse en el próximo escaneo.");
+      });
+    });
+  } catch (_) {}
+}
+
 // ---------- Settings ----------
+function setSecretFieldState(id, hasKey, preview, fallbackPlaceholder) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.value = "";
+  el.dataset.hasSecret = hasKey ? "1" : "0";
+  if (hasKey) {
+    el.placeholder = preview
+      ? `Guardado (${preview}). Dejar vacío para conservar.`
+      : "Guardado (dejar vacío para conservar)";
+  } else {
+    el.placeholder = fallbackPlaceholder || "";
+  }
+}
+
 async function loadSettings() {
-  const { settings: s } = await api("/api/settings");
+  state.settingsLoaded = false;
+  const submitBtn = document.querySelector("#settingsForm button[type='submit']");
+  if (submitBtn) submitBtn.disabled = true;
+  let s;
+  try {
+    const res = await api("/api/settings");
+    s = res.settings || {};
+  } catch (err) {
+    showCornerToast("Error al cargar configuración", err.message, "", true);
+    return;
+  }
   state.settings = s;
   document.getElementById("setPostalCode").value = s.postal_code || "1425";
   document.getElementById("setInterval").value = s.scan_interval_minutes;
@@ -895,6 +1273,7 @@ async function loadSettings() {
   document.getElementById("setVerifyDelivery").checked = s.verify_delivery_before_alert !== false;
   document.getElementById("setMarketOutlierEnabled").checked = s.market_outlier_enabled !== false;
   document.getElementById("setSpecOutlierEnabled").checked = s.spec_outlier_enabled !== false;
+  document.getElementById("setCsiDealAlert").checked = !!s.csi_deal_alert_enabled;
   document.getElementById("setListDiscEnabled").checked = !!s.list_discount_enabled;
   document.getElementById("setDigitErrorEnabled").checked = !!s.digit_error_enabled;
   document.getElementById("setOfficialOnly").checked = !!s.list_discount_official_only;
@@ -904,20 +1283,27 @@ async function loadSettings() {
   document.getElementById("setAutoOpen").checked = !!s.auto_open_critical_url;
   document.getElementById("setTgEnabled").checked = !!s.telegram_enabled;
   document.getElementById("setTgCommands").checked = s.telegram_bot_commands !== false;
-  document.getElementById("setTgToken").value = s.telegram_bot_token || "";
+  setSecretFieldState("setTgToken", !!s.has_telegram_bot_token, s.telegram_bot_token_preview, "123456:ABC-DEF...");
   document.getElementById("setTgChat").value = s.telegram_chat_id || "";
   document.getElementById("setDiscordEnabled").checked = !!s.discord_enabled;
-  document.getElementById("setDiscordUrl").value = s.discord_webhook_url || "";
-  document.getElementById("setMlToken").value = s.ml_access_token || "";
-  document.getElementById("setMlRefresh").value = s.ml_refresh_token || "";
+  setSecretFieldState("setDiscordUrl", !!s.has_discord_webhook_url, s.discord_webhook_url_preview, "https://discord.com/api/webhooks/...");
+  setSecretFieldState("setMlToken", !!s.has_ml_access_token, s.ml_access_token_preview, "APP_USR-...");
+  setSecretFieldState("setMlRefresh", !!s.has_ml_refresh_token, s.ml_refresh_token_preview, "TG-...");
   document.getElementById("setMlClientId").value = s.ml_client_id || "";
-  document.getElementById("setMlClientSecret").value = s.ml_client_secret || "";
-  document.getElementById("setMlRedirectUri").value = s.ml_redirect_uri || "https://localhost:8765/ml-callback";
+  setSecretFieldState("setMlClientSecret", !!s.has_ml_client_secret, s.ml_client_secret_preview, "Client secret");
+  document.getElementById("setMlRedirectUri").value = s.ml_redirect_uri || "https://127.0.0.1:8765/ml-callback";
   document.getElementById("setMlUsePkce").checked = s.ml_use_pkce !== false;
+  state.settingsLoaded = true;
+  if (submitBtn) submitBtn.disabled = false;
 }
 
 document.getElementById("settingsForm").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (!state.settingsLoaded) {
+    showCornerToast("Esperá un instante", "La configuración todavía se está cargando.", "", true);
+    return;
+  }
+  const submitBtn = e.target.querySelector("button[type='submit']");
   const payload = {
     postal_code: document.getElementById("setPostalCode").value.trim(),
     scan_interval_minutes: Number(document.getElementById("setInterval").value || 5),
@@ -937,6 +1323,7 @@ document.getElementById("settingsForm").addEventListener("submit", async (e) => 
     alert_cooldown_hours: Number(document.getElementById("setCooldown").value || 6),
     market_outlier_enabled: document.getElementById("setMarketOutlierEnabled").checked,
     spec_outlier_enabled: document.getElementById("setSpecOutlierEnabled").checked,
+    csi_deal_alert_enabled: document.getElementById("setCsiDealAlert").checked,
     digit_error_enabled: document.getElementById("setDigitErrorEnabled").checked,
     list_discount_official_only: document.getElementById("setOfficialOnly").checked,
     exclude_accessories: document.getElementById("setExcludeAcc").checked,
@@ -945,26 +1332,43 @@ document.getElementById("settingsForm").addEventListener("submit", async (e) => 
     auto_open_critical_url: document.getElementById("setAutoOpen").checked,
     telegram_enabled: document.getElementById("setTgEnabled").checked,
     telegram_bot_commands: document.getElementById("setTgCommands").checked,
-    telegram_bot_token: document.getElementById("setTgToken").value.trim(),
     telegram_chat_id: document.getElementById("setTgChat").value.trim(),
     discord_enabled: document.getElementById("setDiscordEnabled").checked,
-    discord_webhook_url: document.getElementById("setDiscordUrl").value.trim(),
-    ml_access_token: document.getElementById("setMlToken").value.trim(),
-    ml_refresh_token: document.getElementById("setMlRefresh").value.trim(),
     ml_client_id: document.getElementById("setMlClientId").value.trim(),
-    ml_client_secret: document.getElementById("setMlClientSecret").value.trim(),
     ml_redirect_uri: document.getElementById("setMlRedirectUri").value.trim(),
     ml_use_pkce: document.getElementById("setMlUsePkce").checked,
   };
-  await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
-  await loadStatus();
+  const secretMap = {
+    telegram_bot_token: "setTgToken",
+    discord_webhook_url: "setDiscordUrl",
+    ml_access_token: "setMlToken",
+    ml_refresh_token: "setMlRefresh",
+    ml_client_secret: "setMlClientSecret",
+  };
+  for (const [key, id] of Object.entries(secretMap)) {
+    const val = document.getElementById(id).value.trim();
+    if (val) payload[key] = val;
+  }
   const note = document.getElementById("settingsSavedNote");
-  note.textContent = "Configuración guardada";
-  setTimeout(() => (note.textContent = ""), 3500);
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    await loadSettings();
+    await loadStatus();
+    note.textContent = "Configuración guardada";
+    setTimeout(() => (note.textContent = ""), 3500);
+  } catch (err) {
+    note.textContent = "";
+    showCornerToast("Error al guardar configuración", err.message, "", true);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
 });
 
-document.getElementById("btnTestNotif").addEventListener("click", async () => {
+document.getElementById("btnTestNotif").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
   const out = document.getElementById("testNotifResult");
+  btn.disabled = true;
   out.textContent = "Enviando...";
   try {
     const res = await api("/api/test-notification", { method: "POST" });
@@ -974,11 +1378,15 @@ document.getElementById("btnTestNotif").addEventListener("click", async () => {
     out.textContent = summary || "Enviada";
   } catch (err) {
     out.textContent = err.message;
+  } finally {
+    btn.disabled = false;
   }
 });
 
-document.getElementById("btnSimBug").addEventListener("click", async () => {
+document.getElementById("btnSimBug").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
   const out = document.getElementById("testNotifResult");
+  btn.disabled = true;
   out.textContent = "Simulando error ÷10...";
   try {
     const res = await api("/api/simulate-bug", { method: "POST" });
@@ -988,6 +1396,8 @@ document.getElementById("btnSimBug").addEventListener("click", async () => {
     out.textContent = `Simulación enviada (${summary || "ok"})`;
   } catch (err) {
     out.textContent = err.message;
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -1004,7 +1414,8 @@ function formatMlDiag(diag) {
   return parts.join(", ");
 }
 
-document.getElementById("btnMlStartAuth").addEventListener("click", async () => {
+document.getElementById("btnMlStartAuth").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
   const st = document.getElementById("mlOauthStatus");
   const cid = document.getElementById("setMlClientId").value.trim();
   const csec = document.getElementById("setMlClientSecret").value.trim();
@@ -1015,6 +1426,7 @@ document.getElementById("btnMlStartAuth").addEventListener("click", async () => 
     st.textContent = "Completá Client ID y Redirect URI primero.";
     return;
   }
+  btn.disabled = true;
   st.className = "probe-result";
   st.textContent = "Generando enlace seguro OAuth...";
   try {
@@ -1022,15 +1434,19 @@ document.getElementById("btnMlStartAuth").addEventListener("click", async () => 
       method: "POST",
       body: JSON.stringify({ client_id: cid, client_secret: csec, redirect_uri: ruri, use_pkce: pkce }),
     });
-    window.open(res.auth_url, "_blank", "noopener");
+    const authUrl = safeUrl(res.auth_url);
+    if (authUrl) window.open(authUrl, "_blank", "noopener");
     st.textContent = "Se abrió Mercado Libre. Aceptá los permisos, copiá la URL completa a la que te redirige (con ?code=TG-...) aunque la página muestre error de conexión, pegala en el Paso 2 y tocá Canjear.";
   } catch (err) {
     st.className = "probe-result error";
     st.textContent = err.message;
+  } finally {
+    btn.disabled = false;
   }
 });
 
-document.getElementById("btnMlExchange").addEventListener("click", async () => {
+document.getElementById("btnMlExchange").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
   const st = document.getElementById("mlOauthStatus");
   const codeOrUrl = document.getElementById("mlAuthCodeInput").value.trim();
   const cid = document.getElementById("setMlClientId").value.trim();
@@ -1042,6 +1458,7 @@ document.getElementById("btnMlExchange").addEventListener("click", async () => {
     st.textContent = "Pegá primero la URL de retorno o el código TG-... en el Paso 2.";
     return;
   }
+  btn.disabled = true;
   st.className = "probe-result";
   st.textContent = "Canjeando código con Mercado Libre y probando endpoints...";
   try {
@@ -1057,11 +1474,15 @@ document.getElementById("btnMlExchange").addEventListener("click", async () => {
   } catch (err) {
     st.className = "probe-result error";
     st.textContent = err.message;
+  } finally {
+    btn.disabled = false;
   }
 });
 
-document.getElementById("btnMlTestToken").addEventListener("click", async () => {
+document.getElementById("btnMlTestToken").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
   const st = document.getElementById("mlOauthStatus");
+  btn.disabled = true;
   st.className = "probe-result";
   st.textContent = "Probando token contra Mercado Libre...";
   try {
@@ -1070,6 +1491,8 @@ document.getElementById("btnMlTestToken").addEventListener("click", async () => 
   } catch (err) {
     st.className = "probe-result error";
     st.textContent = err.message;
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -1086,18 +1509,46 @@ document.getElementById("profileSelect").addEventListener("change", async (e) =>
 
 // ---------- Product Detail, History & Cross-Store Comparator Modal ----------
 async function openProductModal(productKey) {
-  document.getElementById("historyModal").hidden = false;
-  document.getElementById("modalTitle").textContent = "Cargando...";
+  const reqId = ++state.modalReqId;
+  const modal = document.getElementById("historyModal");
   const delEl = document.getElementById("modalDelivery");
+  const modalLink = document.getElementById("modalLink");
+  const cartLink = document.getElementById("modalCartLink");
+  const ignoreBtn = document.getElementById("modalIgnoreBtn");
+  const statsEl = document.getElementById("modalStats");
+  const chartBox = document.getElementById("modalChart");
+  const compBox = document.getElementById("modalCompare");
+
+  modal.hidden = false;
+  document.getElementById("modalTitle").textContent = "Cargando...";
+  document.getElementById("modalSub").textContent = "";
   delEl.className = "modal-sub";
   delEl.textContent = "Verificando disponibilidad real para tu Código Postal...";
-  document.getElementById("modalCompare").innerHTML = `<div class="muted">Buscando modelos equivalentes en las demás tiendas...</div>`;
+  modalLink.href = "#";
+  modalLink.hidden = true;
+  cartLink.href = "#";
+  cartLink.hidden = true;
+  if (ignoreBtn) ignoreBtn.onclick = null;
+  statsEl.textContent = "";
+  chartBox.innerHTML = "";
+  compBox.innerHTML = `<div class="muted">Buscando modelos equivalentes en las demás tiendas...</div>`;
 
-  const [histData, compData, delData] = await Promise.all([
-    api(`/api/products/${encodeURIComponent(productKey)}/history`),
-    api(`/api/products/${encodeURIComponent(productKey)}/compare`),
-    api(`/api/products/${encodeURIComponent(productKey)}/check-delivery`).catch(() => null),
-  ]);
+  let histData, compData, delData;
+  try {
+    [histData, compData, delData] = await Promise.all([
+      api(`/api/products/${encodeURIComponent(productKey)}/history`),
+      api(`/api/products/${encodeURIComponent(productKey)}/compare`),
+      api(`/api/products/${encodeURIComponent(productKey)}/check-delivery`).catch(() => null),
+    ]);
+  } catch (err) {
+    if (reqId !== state.modalReqId) return;
+    document.getElementById("modalTitle").textContent = "Error al cargar producto";
+    delEl.className = "modal-sub text-red";
+    delEl.textContent = err.message;
+    compBox.innerHTML = "";
+    return;
+  }
+  if (reqId !== state.modalReqId) return;
 
   if (delData && delData.supported && delData.message) {
     delEl.textContent = delData.message;
@@ -1112,23 +1563,42 @@ async function openProductModal(productKey) {
   const csi = fmtCSI(p.max_csi, p.csi_value);
 
   document.getElementById("modalTitle").textContent = p.title;
+  const eanNote = p.ean ? `, EAN ${p.ean}` : "";
   document.getElementById("modalSub").textContent =
-    `En ${p.store_name}, ${p.observations} registros observados` + (csi ? `, ${csi}` : "");
-  document.getElementById("modalLink").href = p.url;
+    `En ${p.store_name}, ${p.observations} registros observados${eanNote}` + (csi ? `, ${csi}` : "");
+  const pSafeUrl = safeUrl(p.url);
+  if (pSafeUrl) {
+    modalLink.href = pSafeUrl;
+    modalLink.hidden = false;
+  } else {
+    modalLink.href = "#";
+    modalLink.hidden = true;
+  }
   document.getElementById("modalMlLink").href = mlSearchUrl(p.title);
 
-  const cartLink = document.getElementById("modalCartLink");
-  if (p.cart_url) {
-    cartLink.href = p.cart_url;
+  if (ignoreBtn) {
+    ignoreBtn.onclick = async () => {
+      await ignoreProductSku(p.product_key, p.title, p.store_name, () => {
+        modal.hidden = true;
+        if (state.tab === "alerts") loadAlerts();
+        if (state.tab === "opportunities") loadOpportunities();
+        loadStatus();
+      });
+    };
+  }
+
+  const cSafeUrl = safeUrl(p.cart_url);
+  if (cSafeUrl) {
+    cartLink.href = cSafeUrl;
     cartLink.hidden = false;
   } else {
+    cartLink.href = "#";
     cartLink.hidden = true;
   }
 
-  document.getElementById("modalStats").textContent =
+  statsEl.textContent =
     `Actual ${fmtARS(p.current_price)} (${fmtUSD(p.current_price)}), mínimo ${fmtARS(p.min_price)}, mediana ${fmtARS(p.median_price)}, máximo ${fmtARS(p.max_price)}`;
 
-  const chartBox = document.getElementById("modalChart");
   if (hist.length < 2) {
     chartBox.innerHTML = `<div class="empty-state">Este producto tiene ${hist.length} registro hasta ahora. Cuando se acumulen más cambios de precio, acá verás la curva evolutiva.</div>`;
   } else {
@@ -1160,7 +1630,6 @@ async function openProductModal(productKey) {
     `;
   }
 
-  const compBox = document.getElementById("modalCompare");
   if (!matches.length) {
     compBox.innerHTML = `<div class="muted">No se encontraron modelos equivalentes en las demás tiendas por ahora. Usá "Buscar en Mercado Libre" para referencia rápida.</div>`;
   } else {
@@ -1175,12 +1644,14 @@ async function openProductModal(productKey) {
         const sellerTxt = m.seller_name && m.seller_name.toLowerCase() !== m.store_name.toLowerCase()
           ? `${m.store_name}, ${m.seller_name}`
           : m.store_name;
+        const matchTxt = m.match_kind === "ean" ? `${sellerTxt}, cruce exacto por EAN` : sellerTxt;
         const csiRow = fmtCSI(m.max_csi, m.csi_value, m.effective_price, m.current_price);
+        const mUrl = safeUrl(m.url) || "#";
         return `
           <div class="compare-row">
             <div>
-              <a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(m.title)}</a>
-              <div class="prod-sub">${esc(sellerTxt)}</div>
+              <a href="${esc(mUrl)}" target="_blank" rel="noopener">${esc(m.title)}</a>
+              <div class="prod-sub">${esc(matchTxt)}</div>
               ${csiRow ? `<span class="csi-text">${esc(csiRow)}</span>` : ""}
             </div>
             <div class="price-block">
@@ -1196,21 +1667,33 @@ async function openProductModal(productKey) {
 }
 
 document.getElementById("modalClose").addEventListener("click", () => {
+  state.modalReqId++;
   document.getElementById("historyModal").hidden = true;
 });
 document.getElementById("historyModal").addEventListener("click", (e) => {
-  if (e.target.id === "historyModal") e.target.hidden = true;
+  if (e.target.id === "historyModal") {
+    state.modalReqId++;
+    e.target.hidden = true;
+  }
 });
 
 // ---------- Top Controls & Filter Listeners ----------
 document.getElementById("btnScanNow").addEventListener("click", async () => {
-  await api("/api/scan/now", { method: "POST", body: JSON.stringify({}) });
+  try {
+    await api("/api/scan/now", { method: "POST", body: JSON.stringify({}) });
+  } catch (err) {
+    showCornerToast("No se pudo iniciar escaneo", err.message, "", true);
+  }
 });
 
 document.getElementById("btnPauseResume").addEventListener("click", async () => {
-  const endpoint = state.runtime.paused ? "/api/monitor/resume" : "/api/monitor/pause";
-  const res = await api(endpoint, { method: "POST" });
-  renderRuntime(res.runtime);
+  try {
+    const endpoint = state.runtime.paused ? "/api/monitor/resume" : "/api/monitor/pause";
+    const res = await api(endpoint, { method: "POST" });
+    renderRuntime(res.runtime);
+  } catch (err) {
+    showCornerToast("Error al pausar/reanudar", err.message, "", true);
+  }
 });
 
 document.getElementById("btnSoundToggle").addEventListener("click", (e) => {
@@ -1219,16 +1702,20 @@ document.getElementById("btnSoundToggle").addEventListener("click", (e) => {
 });
 
 document.getElementById("btnAckAll").addEventListener("click", async () => {
-  await api("/api/alerts/ack-all", { method: "POST" });
-  loadAlerts();
-  loadStatus();
+  try {
+    await api("/api/alerts/ack-all", { method: "POST" });
+    loadAlerts();
+    loadStatus();
+  } catch (err) {
+    showCornerToast("Error al marcar alertas", err.message, "", true);
+  }
 });
 
 ["alertTypeFilter", "alertStoreFilter", "alertSortFilter", "alertOnlyUnacked"].forEach((id) => {
   document.getElementById(id).addEventListener("change", loadAlerts);
 });
 
-["oppMinSavings", "oppMinCsi", "oppStore"].forEach((id) => {
+["oppMinSavings", "oppCategory", "oppSort", "oppMinCsi", "oppStore"].forEach((id) => {
   document.getElementById(id).addEventListener("change", loadOpportunities);
 });
 
@@ -1237,16 +1724,55 @@ document.getElementById("btnAckAll").addEventListener("click", async () => {
 });
 
 ["expStore", "expMinCsi", "expMinDiscount", "expSort", "expInStock", "expOfficialOnly", "expAtlOnly"].forEach((id) => {
-  document.getElementById(id).addEventListener("change", loadExplorer);
+  document.getElementById(id).addEventListener("change", () => {
+    state.explorerOffset = 0;
+    loadExplorer();
+  });
 });
 document.getElementById("expSearch").addEventListener("input", () => {
   clearTimeout(state.explorerTimer);
-  state.explorerTimer = setTimeout(loadExplorer, 240);
+  state.explorerTimer = setTimeout(() => {
+    state.explorerOffset = 0;
+    loadExplorer();
+  }, 240);
 });
 
+const expPrevBtn = document.getElementById("expPrevPage");
+if (expPrevBtn) {
+  expPrevBtn.addEventListener("click", () => {
+    state.explorerOffset = Math.max(0, state.explorerOffset - state.explorerLimit);
+    loadExplorer();
+  });
+}
+const expNextBtn = document.getElementById("expNextPage");
+if (expNextBtn) {
+  expNextBtn.addEventListener("click", () => {
+    if (state.explorerOffset + state.explorerLimit < state.explorerTotal) {
+      state.explorerOffset += state.explorerLimit;
+      loadExplorer();
+    }
+  });
+}
+
 // ---------- Live SSE Stream ----------
+function scheduleSseReload(includeAllTabs = false) {
+  clearTimeout(state.sseReloadTimer);
+  state.sseReloadTimer = setTimeout(() => {
+    loadStatus().catch(() => {});
+    if (state.tab === "alerts") loadAlerts();
+    if (includeAllTabs) {
+      if (state.tab === "opportunities") loadOpportunities();
+      if (state.tab === "changes") loadChanges();
+      if (state.tab === "explorer") loadExplorer();
+    }
+  }, 500);
+}
+
 function connectSSE() {
   const es = new EventSource("/api/events");
+  es.onopen = () => {
+    state.sseRetryMs = 2000;
+  };
   es.addEventListener("status", (ev) => {
     try {
       renderRuntime(JSON.parse(ev.data));
@@ -1263,27 +1789,38 @@ function connectSSE() {
         a.url,
         a.severity === "critical"
       );
-      if (state.tab === "alerts") loadAlerts();
-      loadStatus();
+      scheduleSseReload(false);
     } catch (_) {}
   });
   es.addEventListener("cycle_complete", () => {
-    loadStatus();
-    if (state.tab === "alerts") loadAlerts();
-    if (state.tab === "opportunities") loadOpportunities();
-    if (state.tab === "changes") loadChanges();
-    if (state.tab === "explorer") loadExplorer();
+    scheduleSseReload(true);
   });
   es.onerror = () => {
     es.close();
-    setTimeout(connectSSE, 4000);
+    const dot = document.getElementById("statusDot");
+    const txt = document.getElementById("statusText");
+    if (dot) dot.className = "status-dot offline";
+    if (txt) txt.textContent = "Desconectado — reconectando...";
+    const wait = state.sseRetryMs || 2000;
+    state.sseRetryMs = Math.min(30000, Math.round(wait * 1.6));
+    setTimeout(connectSSE, wait);
   };
 }
 
 // Initial boot
 (async () => {
-  await loadStatus();
-  await loadAlerts();
+  try {
+    await loadStatus();
+  } catch (err) {
+    showCornerToast("No se pudo conectar al estado inicial", err.message, "", true);
+  }
+  try {
+    await loadAlerts();
+  } catch (err) {
+    showCornerToast("No se pudieron cargar alertas", err.message, "", true);
+  }
   connectSSE();
-  setInterval(loadStatus, 30000);
+  setInterval(() => {
+    loadStatus().catch(() => {});
+  }, 30000);
 })();

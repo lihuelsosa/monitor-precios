@@ -3,15 +3,28 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import logging
 import re
 import secrets
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
 from ..models import ProductSnapshot
-from .base import DEFAULT_HEADERS, StoreAdapter
+from .base import (
+    DEFAULT_HEADERS,
+    StoreAdapter,
+    is_non_ars_currency,
+    is_placeholder_price,
+    is_valid_store_host,
+    normalize_list_price,
+    polite_request,
+    sanitize_http_url,
+    select_rotating_queries,
+)
+
+logger = logging.getLogger("monitor-precios.mercadolibre")
 
 
 def generate_pkce_pair() -> tuple[str, str]:
@@ -23,7 +36,10 @@ def generate_pkce_pair() -> tuple[str, str]:
 
 
 def build_ml_auth_url(
-    client_id: str, redirect_uri: str, code_challenge: str | None = None
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str | None = None,
+    state: str | None = None,
 ) -> str:
     params: dict[str, str] = {
         "response_type": "code",
@@ -33,6 +49,8 @@ def build_ml_auth_url(
     if code_challenge:
         params["code_challenge"] = code_challenge
         params["code_challenge_method"] = "S256"
+    if state:
+        params["state"] = state
     return f"https://auth.mercadolibre.com.ar/authorization?{urlencode(params)}"
 
 
@@ -40,7 +58,7 @@ def extract_auth_code(raw_input: str) -> str:
     """Accept either a raw TG-... code or the full redirected URL containing ?code=TG-..."""
     s = (raw_input or "").strip()
     if "code=" in s:
-        parsed = urlparse(s)
+        parsed = urlsplit(s)
         qs = parse_qs(parsed.query)
         if qs.get("code"):
             return qs["code"][0].strip()
@@ -48,6 +66,16 @@ def extract_auth_code(raw_input: str) -> str:
         if m:
             return m.group(1).strip()
     return s
+
+
+def extract_auth_state(raw_input: str) -> str:
+    s = (raw_input or "").strip()
+    if "state=" in s:
+        parsed = urlsplit(s)
+        qs = parse_qs(parsed.query)
+        if qs.get("state"):
+            return qs["state"][0].strip()
+    return ""
 
 
 async def exchange_ml_code(
@@ -120,7 +148,7 @@ async def diagnose_ml_token(client: httpx.AsyncClient, access_token: str) -> dic
 
 
 class MercadoLibreAdapter(StoreAdapter):
-    """Official Mercado Libre API adapter with OAuth token auto-refresh and multi-endpoint support."""
+    """Official Mercado Libre API adapter with OAuth token auto-refresh, ARS guard, CSI fix, and pagination."""
 
     API_BASE = "https://api.mercadolibre.com"
 
@@ -151,21 +179,42 @@ class MercadoLibreAdapter(StoreAdapter):
                     settings["ml_access_token"] = new_access
                     if payload.get("refresh_token"):
                         settings["ml_refresh_token"] = payload["refresh_token"]
+                    cb = settings.get("_on_ml_token_refresh")
+                    if callable(cb):
+                        try:
+                            cb(settings["ml_access_token"], settings["ml_refresh_token"])
+                        except Exception:
+                            pass
                     return new_access
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("ML token refresh failed: %s", type(exc).__name__)
         return None
 
+    @staticmethod
+    def _safe_float(val: Any) -> float:
+        try:
+            return float(val or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     def _parse_item(self, item: dict[str, Any], category_label: str = "") -> ProductSnapshot | None:
+        if not isinstance(item, dict):
+            return None
         item_id = str(item.get("id") or "").strip()
         title = (item.get("title") or "").strip()
-        price = float(item.get("price") or 0.0)
-        if not item_id or not title or price <= 0:
+        currency = str(item.get("currency_id") or "ARS").strip().upper()
+        if is_non_ars_currency(currency, title):
+            return None
+        price = self._safe_float(item.get("price"))
+        if not item_id or not title or is_placeholder_price(price):
             return None
 
-        orig = item.get("original_price")
-        list_price = float(orig) if orig and float(orig) > price else None
-        qty = int(item.get("available_quantity") or 0)
+        orig = self._safe_float(item.get("original_price"))
+        list_price = normalize_list_price(price, orig if orig > 0 else None)
+        try:
+            qty = int(item.get("available_quantity") or 0)
+        except (TypeError, ValueError):
+            qty = 0
         status = str(item.get("status") or "active")
         in_stock = qty > 0 and status == "active"
 
@@ -173,16 +222,25 @@ class MercadoLibreAdapter(StoreAdapter):
         seller_name = str(seller.get("nickname") or "Mercado Libre").strip()
         official_store_id = item.get("official_store_id")
 
-        thumb = str(item.get("thumbnail") or "").replace("http://", "https://")
-        permalink = str(item.get("permalink") or f"https://articulo.mercadolibre.com.ar/{item_id}")
+        thumb = sanitize_http_url(str(item.get("thumbnail") or "").replace("http://", "https://"))
+        permalink = sanitize_http_url(str(item.get("permalink") or f"https://articulo.mercadolibre.com.ar/{item_id}"))
+        if not permalink:
+            return None
 
-        # Installments (CSI) if present on search result
+        # Fixed CSI check: 0.0 is falsy in Python! Must check `raw_rate is not None`.
         inst = item.get("installments") or {}
         max_csi = 0
         csi_val = 0.0
-        if inst and float(inst.get("rate") or 1.0) == 0.0 and int(inst.get("quantity") or 0) >= 2:
-            max_csi = int(inst["quantity"])
-            csi_val = round(float(inst.get("amount") or 0.0), 2)
+        if isinstance(inst, dict) and inst.get("rate") is not None:
+            try:
+                raw_rate = float(inst["rate"])
+                iqty = int(inst.get("quantity") or 0)
+                iamt = float(inst.get("amount") or 0.0)
+                if raw_rate == 0.0 and iqty >= 2 and iamt > 0 and (iqty * iamt) <= price * 1.03:
+                    max_csi = iqty
+                    csi_val = round(iamt, 2)
+            except (TypeError, ValueError):
+                pass
 
         return ProductSnapshot(
             store_id=self.store_id,
@@ -190,8 +248,8 @@ class MercadoLibreAdapter(StoreAdapter):
             external_id=item_id,
             title=title,
             price=round(price, 2),
-            list_price=round(list_price, 2) if list_price else None,
-            currency=str(item.get("currency_id") or "ARS"),
+            list_price=list_price,
+            currency="ARS",
             in_stock=in_stock,
             stock_qty=qty,
             url=permalink,
@@ -205,27 +263,32 @@ class MercadoLibreAdapter(StoreAdapter):
         )
 
     def _parse_catalog_product(self, prod: dict[str, Any], category_label: str = "") -> ProductSnapshot | None:
+        if not isinstance(prod, dict):
+            return None
         buy_box = prod.get("buy_box_winner") or {}
-        price = float(buy_box.get("price") or 0.0)
+        currency = str(buy_box.get("currency_id") or "ARS").strip().upper()
+        if is_non_ars_currency(currency):
+            return None
+        price = self._safe_float(buy_box.get("price"))
         pid = str(prod.get("id") or "").strip()
         title = str(prod.get("name") or "").strip()
-        if not pid or not title or price <= 0:
+        if not pid or not title or is_placeholder_price(price):
             return None
-        orig = buy_box.get("original_price")
-        list_price = float(orig) if orig and float(orig) > price else None
+        orig = self._safe_float(buy_box.get("original_price"))
+        list_price = normalize_list_price(price, orig if orig > 0 else None)
         pics = prod.get("pictures") or []
-        thumb = str(pics[0].get("url") or "").replace("http://", "https://") if pics else ""
-        item_id = str(buy_box.get("item_id") or pid)
+        thumb = sanitize_http_url(str(pics[0].get("url") or "").replace("http://", "https://")) if pics and isinstance(pics[0], dict) else ""
+        # Stable external_id keyed by catalog product id so buy-box seller rotation preserves history!
         url = f"https://www.mercadolibre.com.ar/p/{pid}"
         return ProductSnapshot(
             store_id=self.store_id,
             store_name=self.store_name,
-            external_id=item_id,
+            external_id=pid,
             title=title,
             price=round(price, 2),
-            list_price=round(list_price, 2) if list_price else None,
-            currency=str(buy_box.get("currency_id") or "ARS"),
-            in_stock=True,
+            list_price=list_price,
+            currency="ARS",
+            in_stock=bool(buy_box),
             url=url,
             image_url=thumb,
             category=category_label,
@@ -236,8 +299,10 @@ class MercadoLibreAdapter(StoreAdapter):
     async def _fetch_highlights_fallback(
         self, client: httpx.AsyncClient, headers: dict[str, str], category_id: str, label: str
     ) -> list[ProductSnapshot]:
-        """Fallback when PolicyAgent blocks /sites/MLA/search: use official Highlights + Items/Products."""
-        r = await client.get(f"{self.API_BASE}/highlights/MLA/category/{category_id}", headers=headers, timeout=15.0)
+        r = await polite_request(
+            client, "GET", f"{self.API_BASE}/highlights/MLA/category/{category_id}",
+            headers=headers, retries=1, timeout=15.0,
+        )
         if r.status_code != 200:
             return []
         content = r.json().get("content") or []
@@ -246,11 +311,9 @@ class MercadoLibreAdapter(StoreAdapter):
         snaps: list[ProductSnapshot] = []
 
         if item_ids:
-            ri = await client.get(
-                f"{self.API_BASE}/items",
-                params={"ids": ",".join(item_ids)},
-                headers=headers,
-                timeout=15.0,
+            ri = await polite_request(
+                client, "GET", f"{self.API_BASE}/items",
+                params={"ids": ",".join(item_ids)}, headers=headers, retries=1, timeout=15.0,
             )
             if ri.status_code == 200:
                 for entry in ri.json():
@@ -260,7 +323,10 @@ class MercadoLibreAdapter(StoreAdapter):
                             snaps.append(s)
 
         for pid in prod_ids:
-            rp = await client.get(f"{self.API_BASE}/products/{pid}", headers=headers, timeout=12.0)
+            rp = await polite_request(
+                client, "GET", f"{self.API_BASE}/products/{pid}",
+                headers=headers, retries=1, timeout=12.0,
+            )
             if rp.status_code == 200:
                 s = self._parse_catalog_product(rp.json(), category_label=label)
                 if s:
@@ -269,7 +335,7 @@ class MercadoLibreAdapter(StoreAdapter):
         return snaps
 
     async def fetch_products(
-        self, client: httpx.AsyncClient, settings: dict[str, Any]
+        self, client: httpx.AsyncClient, settings: dict[str, Any], *, fast_only: bool = False
     ) -> list[ProductSnapshot]:
         token = (settings.get("ml_access_token") or "").strip()
         if not token:
@@ -283,37 +349,60 @@ class MercadoLibreAdapter(StoreAdapter):
         seen: dict[str, ProductSnapshot] = {}
         search_blocked = False
 
-        for query in self.cfg.get("queries", []):
+        all_queries = self.cfg.get("queries", [])
+        if fast_only:
+            queries, self._fast_cursor = select_rotating_queries(all_queries, 4, self._fast_cursor)
+        else:
+            queries = all_queries
+
+        for query in queries:
             cat_id = query["category"]
             label = query.get("label", "")
+            limit = min(int(query.get("limit", 50)), 50)
+            pages = 1 if fast_only else int(query.get("pages", 2))
 
             if not search_blocked:
-                params: dict[str, Any] = {
-                    "category": cat_id,
-                    "limit": int(query.get("limit", 50)),
-                    "condition": "new",
-                }
-                url = f"{self.API_BASE}/sites/MLA/search"
-                resp = await client.get(url, params=params, headers=headers, timeout=15.0)
-                if resp.status_code == 401:
-                    new_tok = await self._refresh_token_if_possible(client, settings)
-                    if new_tok:
-                        headers["Authorization"] = f"Bearer {new_tok}"
-                        resp = await client.get(url, params=params, headers=headers, timeout=15.0)
+                hit_ok = False
+                for page_idx in range(pages):
+                    params: dict[str, Any] = {
+                        "category": cat_id,
+                        "limit": limit,
+                        "offset": page_idx * limit,
+                        "condition": "new",
+                    }
+                    if page_idx >= 1:
+                        params["sort"] = "price_asc"
+                    url = f"{self.API_BASE}/sites/MLA/search"
+                    try:
+                        resp = await polite_request(client, "GET", url, params=params, headers=headers, retries=2, timeout=15.0)
+                    except httpx.HTTPError as exc:
+                        logger.warning("ML search error (%s): %s", cat_id, exc)
+                        break
+                    if resp.status_code == 401:
+                        new_tok = await self._refresh_token_if_possible(client, settings)
+                        if new_tok:
+                            headers["Authorization"] = f"Bearer {new_tok}"
+                            resp = await polite_request(client, "GET", url, params=params, headers=headers, retries=1, timeout=15.0)
 
-                if resp.status_code == 200:
-                    for item in resp.json().get("results") or []:
-                        snap = self._parse_item(item, category_label=label)
-                        if snap:
-                            seen[snap.external_id] = snap
-                    await asyncio.sleep(0.25)
+                    if resp.status_code == 200:
+                        hit_ok = True
+                        results = resp.json().get("results") or []
+                        for item in results:
+                            snap = self._parse_item(item, category_label=label)
+                            if snap:
+                                seen[snap.external_id] = snap
+                        if len(results) < limit:
+                            break
+                        await asyncio.sleep(0.25)
+                        continue
+                    if resp.status_code == 403:
+                        search_blocked = True
+                        break
+                    logger.warning("ML API HTTP %s for %s", resp.status_code, cat_id)
+                    break
+                if hit_ok and not search_blocked:
                     continue
-                if resp.status_code == 403:
-                    search_blocked = True
-                else:
-                    raise RuntimeError(f"Mercado Libre API devolvió HTTP {resp.status_code}")
 
-            # Fallback via official Highlights + Products/Items
             fb_snaps = await self._fetch_highlights_fallback(client, headers, cat_id, label)
             for snap in fb_snaps:
                 seen[snap.external_id] = snap
@@ -329,30 +418,43 @@ class MercadoLibreAdapter(StoreAdapter):
     async def fetch_single_url(
         self, client: httpx.AsyncClient, url: str, settings: dict[str, Any]
     ) -> ProductSnapshot | None:
-        if "mercadolibre" not in url.lower() and not url.upper().startswith("MLA"):
+        raw_url = (url or "").strip()
+        if not raw_url.upper().startswith("MLA") and not is_valid_store_host(raw_url, "mercadolibre.com.ar"):
             return None
         token = (settings.get("ml_access_token") or "").strip()
+        if not token:
+            token = await self._refresh_token_if_possible(client, settings) or ""
         if not token:
             return None
         headers = {**DEFAULT_HEADERS, "Authorization": f"Bearer {token}"}
 
-        # Support catalog product URLs (/p/MLA123456)
-        m_prod = re.search(r"/p/(MLA\d+)", url, re.I)
-        if m_prod:
-            rp = await client.get(f"{self.API_BASE}/products/{m_prod.group(1).upper()}", headers=headers, timeout=15.0)
+        async def _get(target_url: str) -> httpx.Response:
+            nonlocal headers
+            r = await polite_request(client, "GET", target_url, headers=headers, retries=1, timeout=15.0)
+            if r.status_code == 401:
+                new_tok = await self._refresh_token_if_possible(client, settings)
+                if new_tok:
+                    headers["Authorization"] = f"Bearer {new_tok}"
+                    r = await polite_request(client, "GET", target_url, headers=headers, retries=1, timeout=15.0)
+            return r
+
+        try:
+            m_prod = re.search(r"/p/(MLA\d+)", raw_url, re.I)
+            if m_prod:
+                rp = await _get(f"{self.API_BASE}/products/{m_prod.group(1).upper()}")
+                if rp.status_code == 200:
+                    return self._parse_catalog_product(rp.json())
+
+            m = re.search(r"(MLA-?\d+)", raw_url.upper())
+            if not m:
+                return None
+            item_id = m.group(1).replace("-", "")
+            resp = await _get(f"{self.API_BASE}/items/{item_id}")
+            if resp.status_code == 200:
+                return self._parse_item(resp.json())
+            rp = await _get(f"{self.API_BASE}/products/{item_id}")
             if rp.status_code == 200:
                 return self._parse_catalog_product(rp.json())
-
-        # Standard item listing URL (/MLA-1234567890-...)
-        m = re.search(r"(MLA-?\d+)", url.upper())
-        if not m:
-            return None
-        item_id = m.group(1).replace("-", "")
-        resp = await client.get(f"{self.API_BASE}/items/{item_id}", headers=headers, timeout=15.0)
-        if resp.status_code == 200:
-            return self._parse_item(resp.json())
-        # Fallback try as catalog product ID
-        rp = await client.get(f"{self.API_BASE}/products/{item_id}", headers=headers, timeout=15.0)
-        if rp.status_code == 200:
-            return self._parse_catalog_product(rp.json())
+        except Exception as exc:
+            logger.debug("ML fetch_single_url error: %s", exc)
         return None

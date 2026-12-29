@@ -4,7 +4,7 @@ param(
 
 $TaskName = "MonitorDePreciosLocal"
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$PythonW = Join-Path $ProjectDir ".venv\Scripts\pythonw.exe"
+$LauncherExe = Join-Path $ProjectDir "Monitor de Precios.exe"
 
 if ($Desinstalar) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -12,20 +12,23 @@ if ($Desinstalar) {
     exit 0
 }
 
-if (-not (Test-Path $PythonW)) {
-    Write-Error "No se encontro $PythonW. Verifica que el entorno virtual exista."
+if (-not (Test-Path $LauncherExe)) {
+    Write-Error "No se encontro $LauncherExe. Ejecuta launcher\build_exe.ps1 primero."
     exit 1
 }
 
 $Action = New-ScheduledTaskAction `
-    -Execute $PythonW `
-    -Argument "-m uvicorn app.main:app --host 127.0.0.1 --port 8765" `
+    -Execute $LauncherExe `
+    -Argument "--start --no-browser" `
     -WorkingDirectory $ProjectDir
 
-$Trigger = New-ScheduledTaskTrigger -AtLogOn
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+    -MultipleInstances IgnoreNew `
+    -StartWhenAvailable `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 2)
 

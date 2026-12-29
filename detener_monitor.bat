@@ -1,4 +1,21 @@
 @echo off
-echo Deteniendo procesos del Monitor de Precios en puerto 8765...
-powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }; Write-Host 'Monitor detenido.' -ForegroundColor Yellow"
+chcp 65001 >nul
+set PYTHONUTF8=1
+cd /d "%~dp0"
+
+if not exist "Monitor de Precios.exe" (
+    echo [AVISO] No se encontro "Monitor de Precios.exe". Usa el icono de bandeja o compila con launcher\build_exe.ps1.
+    pause
+    exit /b 1
+)
+
+echo Deteniendo Monitor de Precios...
+"%~dp0Monitor de Precios.exe" --stop
+timeout /t 2 /nobreak >nul
+"%~dp0Monitor de Precios.exe" --status
+if %errorlevel% equ 0 (
+    echo [AVISO] El monitor sigue respondiendo en el puerto 8765.
+) else (
+    echo Monitor detenido correctamente.
+)
 pause

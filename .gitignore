@@ -5,5 +5,10 @@ data/
 *.db
 *.db-shm
 *.db-wal
+*.bak*
+*.log
+*.log.*
+Monitor de Precios.exe
+launcher/app.ico
 .env
 .DS_Store

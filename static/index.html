@@ -79,6 +79,7 @@
               <option value="spec_outlier">Error fuera de escala (segmento)</option>
               <option value="price_error">Posible error de precio</option>
               <option value="market_outlier">Anomalía de mercado</option>
+              <option value="csi_deal">Oportunidad en cuotas sin interés</option>
               <option value="historical_drop">Caída histórica fuerte</option>
               <option value="watchlist_hit">Objetivo de seguimiento</option>
               <option value="list_discount">Descuento extremo vs. lista</option>
@@ -107,9 +108,44 @@
         <div class="toolbar">
           <div class="toolbar-group">
             <select id="oppMinSavings" class="input">
-              <option value="35" selected>35% o más debajo del mercado (solo fuertes)</option>
+              <option value="20">20% o más debajo del mercado</option>
+              <option value="25" selected>25% o más debajo del mercado</option>
+              <option value="35">35% o más debajo del mercado (solo fuertes)</option>
               <option value="50">50% o más debajo del mercado (brutales)</option>
-              <option value="25">25% o más debajo del mercado</option>
+            </select>
+            <select id="oppCategory" class="input">
+              <option value="">Todas las categorías</option>
+              <option value="phone">Celulares</option>
+              <option value="tv">Smart TV</option>
+              <option value="notebook">Notebooks</option>
+              <option value="gpu">Placas de Video</option>
+              <option value="cpu">Procesadores</option>
+              <option value="monitor">Monitores</option>
+              <option value="console">Consolas</option>
+              <option value="tablet">Tablets</option>
+              <option value="audio">Audio</option>
+              <option value="synth">Sintetizadores y Modular</option>
+              <option value="drum_machine">Máquinas de Ritmo y Samplers</option>
+              <option value="midi_studio">MIDI, DJ y Estudio</option>
+              <option value="pedal">Pedales de Guitarra</option>
+              <option value="tools">Herramientas Eléctricas</option>
+              <option value="printer3d">Impresión 3D</option>
+              <option value="lego">LEGO y Coleccionables</option>
+              <option value="watch">Relojes y Smartwatches</option>
+              <option value="grill">Parrillas y Hornos</option>
+              <option value="chair">Sillas Ergonómicas y Gamer</option>
+              <option value="shoes">Zapatillas y Calzado</option>
+              <option value="tire">Neumáticos</option>
+              <option value="spirits">Whiskies y Bebidas</option>
+              <option value="camera">Cámaras, Drones y Proyectores</option>
+              <option value="coffee">Café, Batidoras y Robot</option>
+              <option value="outdoor">Outdoor, Bicis y Monopatines</option>
+              <option value="ac">Aires Acondicionados</option>
+              <option value="fridge">Heladeras</option>
+            </select>
+            <select id="oppSort" class="input">
+              <option value="savings">Ordenar por ahorro nominal</option>
+              <option value="effective">Ordenar por costo efectivo (con cuotas)</option>
             </select>
             <select id="oppMinCsi" class="input">
               <option value="0">Cualquier financiación</option>
@@ -138,6 +174,24 @@
               </tr>
             </thead>
             <tbody id="oppDealsBody"></tbody>
+          </table>
+        </div>
+
+        <h2 class="section-title section-gap">Mejores compras por Cuotas Sin Interés (costo efectivo vs. mercado)</h2>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Producto</th>
+                <th>Tienda y cuotas</th>
+                <th class="num">Precio nominal</th>
+                <th class="num">Equiv. contado</th>
+                <th class="num">Consenso mercado</th>
+                <th class="num">Ahorro real</th>
+                <th class="actions-col">Acción</th>
+              </tr>
+            </thead>
+            <tbody id="oppCsiBody"></tbody>
           </table>
         </div>
 
@@ -211,6 +265,22 @@
           <button class="cat-btn" data-cat="monitor">Monitores</button>
           <button class="cat-btn" data-cat="console">Consolas</button>
           <button class="cat-btn" data-cat="audio">Audio</button>
+          <button class="cat-btn" data-cat="synth">Sintetizadores</button>
+          <button class="cat-btn" data-cat="drum_machine">Máquinas de Ritmo</button>
+          <button class="cat-btn" data-cat="midi_studio">MIDI, DJ y Estudio</button>
+          <button class="cat-btn" data-cat="pedal">Pedales de Guitarra</button>
+          <button class="cat-btn" data-cat="tools">Herramientas</button>
+          <button class="cat-btn" data-cat="printer3d">Impresión 3D</button>
+          <button class="cat-btn" data-cat="lego">LEGO</button>
+          <button class="cat-btn" data-cat="watch">Relojes y Smartwatches</button>
+          <button class="cat-btn" data-cat="grill">Parrillas y Hornos</button>
+          <button class="cat-btn" data-cat="chair">Sillas Ergonómicas</button>
+          <button class="cat-btn" data-cat="shoes">Zapatillas</button>
+          <button class="cat-btn" data-cat="tire">Neumáticos</button>
+          <button class="cat-btn" data-cat="spirits">Whiskies y Vinos</button>
+          <button class="cat-btn" data-cat="camera">Cámaras y Proyectores</button>
+          <button class="cat-btn" data-cat="coffee">Café y Robot</button>
+          <button class="cat-btn" data-cat="outdoor">Outdoor y Monopatines</button>
           <button class="cat-btn" data-cat="electro">Electrodomésticos</button>
         </div>
 
@@ -272,6 +342,11 @@
             <tbody id="explorerBody"></tbody>
           </table>
         </div>
+        <div class="pager-row" id="explorerPager" hidden>
+          <button type="button" class="btn btn-sm" id="expPrevPage">Anterior</button>
+          <span class="muted" id="expPageInfo">Página 1</span>
+          <button type="button" class="btn btn-sm" id="expNextPage">Siguiente</button>
+        </div>
       </section>
 
       <!-- TAB 5: WATCHLIST -->
@@ -288,6 +363,10 @@
                 <button type="button" class="btn btn-sm" data-preset="notebook">Notebooks</button>
                 <button type="button" class="btn btn-sm" data-preset="phone">Galaxy S / iPhone</button>
                 <button type="button" class="btn btn-sm" data-preset="monitor">Monitor 144Hz+</button>
+                <button type="button" class="btn btn-sm" data-preset="synth">Sintetizadores</button>
+                <button type="button" class="btn btn-sm" data-preset="drums">Máquinas de Ritmo</button>
+                <button type="button" class="btn btn-sm" data-preset="midi">MIDI / Modular / Estudio</button>
+                <button type="button" class="btn btn-sm" data-preset="pedal">Pedales de Guitarra</button>
               </div>
             </div>
             <div class="form-row">
@@ -368,6 +447,7 @@
                 <tr>
                   <th>Activa</th>
                   <th>Tienda</th>
+                  <th>Cumplimiento</th>
                   <th>Conector</th>
                   <th class="num">Productos</th>
                   <th class="num">Latencia</th>
@@ -399,6 +479,29 @@
                 </tr>
               </thead>
               <tbody id="sniperBenchmarksBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="section-head">
+            <h2 class="section-title">Productos ignorados y falsos positivos</h2>
+          </div>
+          <p class="helper-copy">
+            Los productos ignorados no vuelven a disparar alertas ni aparecen en Oportunidades. Podés restaurarlos en cualquier momento.
+          </p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Producto</th>
+                  <th>Tienda</th>
+                  <th>Motivo</th>
+                  <th>Ignorado</th>
+                  <th class="actions-col">Acción</th>
+                </tr>
+              </thead>
+              <tbody id="ignoredTableBody"></tbody>
             </table>
           </div>
         </div>
@@ -474,6 +577,9 @@
               <input type="checkbox" id="setSpecOutlierEnabled"> Activar detector autocalibrado por segmento (60%+ debajo del piso real p10)
             </label>
             <label class="checkbox-label block-check">
+              <input type="checkbox" id="setCsiDealAlert"> Alertar también por compras ganadoras en 12+ cuotas sin interés (48%+ de ahorro efectivo vs. mercado)
+            </label>
+            <label class="checkbox-label block-check">
               <input type="checkbox" id="setListDiscEnabled"> Alertar también por precio tachado de lista (desactivado para evitar listas infladas)
             </label>
             <label class="checkbox-label block-check">
@@ -516,7 +622,7 @@
               <input type="text" id="setTgChat" class="input" placeholder="Ej. 123456789">
             </div>
             <p class="helper-copy">
-              Comandos en tu bot: <code>/estado</code>, <code>/buscar rtx 5070</code>, <code>/ofertas</code>, <code>/seguir ps5 900000</code>, <code>/reglas</code>, <code>/escanear</code>, <code>/pausar</code>, <code>/reanudar</code>.
+              Comandos en tu bot: <code>/estado</code>, <code>/buscar minilogue</code>, <code>/buscar strymon</code>, <code>/ofertas</code>, <code>/seguir tr-8s 700usd</code>, <code>/reglas</code>, <code>/escanear</code>, <code>/pausar</code>, <code>/reanudar</code>.
             </p>
 
             <hr class="divider">
@@ -540,7 +646,7 @@
             <h2 class="section-title">Mercado Libre Argentina (Asistente OAuth 2.0 + PKCE)</h2>
             <p class="helper-copy">
               Creá una app gratuita en <a href="https://developers.mercadolibre.com.ar/devcenter" target="_blank" rel="noopener">developers.mercadolibre.com.ar/devcenter</a>
-              con Redirect URI <code>https://localhost:8765/ml-callback</code> (activá permiso de lectura y <em>offline_access</em> para renovación automática).
+              con Redirect URI <code>https://127.0.0.1:8765/ml-callback</code> (activá permiso de lectura y <em>offline_access</em> para renovación automática).
               Luego completá <strong>Client ID</strong> y <strong>Client Secret</strong> y seguí los 2 pasos:
             </p>
             <div class="ml-grid">
@@ -554,11 +660,11 @@
               </div>
               <div class="form-row">
                 <label>Redirect URI (debe coincidir exactamente con DevCenter)</label>
-                <input type="url" id="setMlRedirectUri" class="input" placeholder="https://localhost:8765/ml-callback">
+                <input type="url" id="setMlRedirectUri" class="input" placeholder="https://127.0.0.1:8765/ml-callback">
               </div>
               <div class="form-row">
                 <label>Paso 2: Pegá acá la URL completa a la que te redirigió ML (o el código TG-...)</label>
-                <input type="text" id="mlAuthCodeInput" class="input" placeholder="https://localhost:8765/ml-callback?code=TG-...">
+                <input type="text" id="mlAuthCodeInput" class="input" placeholder="https://127.0.0.1:8765/ml-callback?code=TG-...">
               </div>
             </div>
             <label class="checkbox-label block-check">
@@ -594,7 +700,7 @@
   </div>
 
   <!-- Product Detail, History & Cross-Store Comparator Modal -->
-  <div class="modal-backdrop" id="historyModal" hidden>
+  <div class="modal-backdrop" id="historyModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" hidden>
     <div class="modal-card">
       <div class="modal-head">
         <div>
@@ -612,6 +718,7 @@
       <div class="modal-footer">
         <div id="modalStats" class="modal-stats"></div>
         <div class="row-actions">
+          <button type="button" id="modalIgnoreBtn" class="btn btn-danger">Ignorar SKU</button>
           <a id="modalMlLink" class="btn btn-ghost" href="#" target="_blank" rel="noopener">Buscar en Mercado Libre</a>
           <a id="modalCartLink" class="btn btn-ghost" href="#" target="_blank" rel="noopener" hidden>Directo al carrito</a>
           <a id="modalLink" class="btn btn-primary" href="#" target="_blank" rel="noopener">Abrir en tienda</a>
