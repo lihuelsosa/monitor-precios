@@ -469,6 +469,82 @@ class TelegramMonetizationTests(unittest.TestCase):
         self.assertTrue(answers and answers[0].get("show_alert") is True)
         self.assertIsNone(self.db.get_subscriber("123456"))
 
+    def test_user_id_capture_from_start_channel_join_and_vip_by_username(self) -> None:
+        sent: list[dict] = []
+
+        async def _fake_post(url: str, json: dict | None = None, **_kwargs):
+            if url.endswith("/sendMessage"):
+                sent.append(json or {})
+            if url.endswith("/createChatInviteLink"):
+                return _FakeResp(200, {"ok": True, "result": {"invite_link": "https://t.me/+abc"}})
+            return _FakeResp(200, {"ok": True, "result": True})
+
+        fake_client = AsyncMock()
+        fake_client.post.side_effect = _fake_post
+        token = self.base_settings["telegram_bot_token"]
+        owner = self.base_settings["telegram_chat_id"]
+        saad = {"id": 555666777, "first_name": "Saad", "username": "SaadAR", "is_bot": False}
+
+        # 1) /start in private: stored + owner pinged with a one-tap gift button
+        asyncio.run(self.bot._track_update(
+            fake_client, token, owner,
+            {"update_id": 1, "message": {"chat": {"id": 555666777, "type": "private"}, "from": saad, "text": "/start"}},
+            self.base_settings,
+        ))
+        row = self.db.find_bot_users("saad")[0]
+        self.assertEqual(row["telegram_user_id"], "555666777")
+        self.assertEqual(row["first_source"], "start")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["chat_id"], owner)
+        self.assertIn("555666777", sent[0]["text"])
+        self.assertEqual(sent[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "owner:gift:555666777:30")
+
+        # 2) Second message: no new ping, interactions grow
+        asyncio.run(self.bot._track_update(
+            fake_client, token, owner,
+            {"update_id": 2, "message": {"chat": {"id": 555666777, "type": "private"}, "from": saad, "text": "hola"}},
+            self.base_settings,
+        ))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.db.find_bot_users("555666777")[0]["interactions"], 2)
+
+        # 3) Someone joins the free channel (by @username config): stored silently
+        other = {"id": 111222333, "first_name": "Juan", "is_bot": False}
+        asyncio.run(self.bot._track_update(
+            fake_client, token, owner,
+            {"update_id": 3, "chat_member": {
+                "chat": {"id": -1009, "type": "channel", "username": "cazador_test_free"},
+                "from": other,
+                "old_chat_member": {"status": "left", "user": other},
+                "new_chat_member": {"status": "member", "user": other},
+            }},
+            self.base_settings,
+        ))
+        juan = self.db.find_bot_users("111222333")[0]
+        self.assertEqual(juan["first_source"], "join_free")
+        self.assertEqual(juan["free_channel_status"], "member")
+        self.assertEqual(len(sent), 1)
+
+        # 4) Owner grants VIP by @username
+        handled = asyncio.run(self.bot._handle_owner_vip_async_command(
+            fake_client, token, owner, "/vip_alta @saadar 15", self.base_settings
+        ))
+        self.assertTrue(handled)
+        sub = self.db.get_subscriber("555666777")
+        self.assertIsNotNone(sub)
+        self.assertEqual(sub["status"], "active")
+
+        # 5) Unknown username is reported, nothing granted
+        sent.clear()
+        asyncio.run(self.bot._handle_owner_vip_async_command(
+            fake_client, token, owner, "/vip_alta @nadie", self.base_settings
+        ))
+        self.assertIn("No tengo registrado", sent[-1]["text"])
+
+        # 6) /usuarios lists IDs; /mi_id is public
+        self.assertIn("555666777", self.bot.handle_command_text("/usuarios saad"))
+        self.assertTrue(is_public_command("/mi_id"))
+
     def test_api_masks_mp_token_and_enforces_csrf(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_api:
             os.environ["MONITOR_TEST_MODE"] = "1"

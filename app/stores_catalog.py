@@ -2095,6 +2095,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tg_referral_needed": 3,
     "tg_referral_reward_days": 7,
     "tg_referral_max_rewards": 3,
+    "tg_notify_new_users": True,
     "mp_payment_link": "",
     "mp_access_token": "",
     "whop_checkout_url": "",

@@ -596,6 +596,25 @@ class Database:
             );
 
             CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_user_id, status);
+
+            CREATE TABLE IF NOT EXISTS bot_users (
+                telegram_user_id TEXT PRIMARY KEY,
+                username TEXT DEFAULT '',
+                first_name TEXT DEFAULT '',
+                last_name TEXT DEFAULT '',
+                language_code TEXT DEFAULT '',
+                is_bot INTEGER DEFAULT 0,
+                first_source TEXT DEFAULT '',
+                last_source TEXT DEFAULT '',
+                free_channel_status TEXT DEFAULT '',
+                vip_channel_status TEXT DEFAULT '',
+                interactions INTEGER DEFAULT 0,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bot_users_username ON bot_users(username COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_bot_users_last_seen ON bot_users(last_seen_at DESC);
             """
         )
         self._conn.commit()
@@ -2351,6 +2370,91 @@ class Database:
             with self._lock:
                 return _query()
         return _query()
+
+    # ---------- Bot users (ID capture) ----------
+    def upsert_bot_user(
+        self,
+        user: dict[str, Any],
+        *,
+        source: str,
+        free_channel_status: str | None = None,
+        vip_channel_status: str | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Records any Telegram user that touches the bot or its channels. Returns (row, is_new)."""
+        uid = str((user or {}).get("id") or "").strip()
+        if not uid.isdigit():
+            return None, False
+        username = str(user.get("username") or "").lstrip("@").strip()[:64]
+        first = str(user.get("first_name") or "").strip()[:80]
+        last = str(user.get("last_name") or "").strip()[:80]
+        lang = str(user.get("language_code") or "").strip()[:12]
+        is_bot = 1 if user.get("is_bot") else 0
+        src = str(source or "").strip()[:40]
+        now = utcnow_iso()
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO bot_users (telegram_user_id, username, first_name, last_name, language_code, "
+                    "is_bot, first_source, last_source, free_channel_status, vip_channel_status, interactions, "
+                    "first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    (uid, username, first, last, lang, is_bot, src, src,
+                     free_channel_status or "", vip_channel_status or "", now, now),
+                )
+                is_new = bool(cur.rowcount)
+                if not is_new:
+                    self._conn.execute(
+                        "UPDATE bot_users SET "
+                        "username = CASE WHEN ? != '' THEN ? ELSE username END, "
+                        "first_name = CASE WHEN ? != '' THEN ? ELSE first_name END, "
+                        "last_name = CASE WHEN ? != '' THEN ? ELSE last_name END, "
+                        "language_code = CASE WHEN ? != '' THEN ? ELSE language_code END, "
+                        "last_source = ?, "
+                        "free_channel_status = COALESCE(?, free_channel_status), "
+                        "vip_channel_status = COALESCE(?, vip_channel_status), "
+                        "interactions = interactions + 1, last_seen_at = ? "
+                        "WHERE telegram_user_id = ?",
+                        (username, username, first, first, last, last, lang, lang, src,
+                         free_channel_status, vip_channel_status, now, uid),
+                    )
+                row = self._conn.execute("SELECT * FROM bot_users WHERE telegram_user_id = ?", (uid,)).fetchone()
+                return (dict(row) if row else None), is_new
+
+    def find_bot_users(self, query: str = "", limit: int = 20) -> list[dict[str, Any]]:
+        q = str(query or "").strip().lstrip("@")
+        conn, lock_needed = self._get_read_conn()
+        if q:
+            like = f"%{q}%"
+            sql = (
+                "SELECT * FROM bot_users WHERE telegram_user_id = ? OR username LIKE ? COLLATE NOCASE "
+                "OR first_name LIKE ? COLLATE NOCASE OR last_name LIKE ? COLLATE NOCASE "
+                "OR (first_name || ' ' || last_name) LIKE ? COLLATE NOCASE "
+                "ORDER BY CASE WHEN lower(username) = lower(?) THEN 0 ELSE 1 END, last_seen_at DESC LIMIT ?"
+            )
+            params: tuple[Any, ...] = (q, like, like, like, like, q, int(limit))
+        else:
+            sql = "SELECT * FROM bot_users ORDER BY last_seen_at DESC LIMIT ?"
+            params = (int(limit),)
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, params).fetchall()]
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def resolve_bot_user_id(self, ref: str) -> str | None:
+        """Accepts a numeric ID or @username and returns the numeric Telegram ID if known."""
+        r = str(ref or "").strip()
+        if r.isdigit():
+            return r
+        uname = r.lstrip("@")
+        if not uname:
+            return None
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT telegram_user_id FROM bot_users WHERE lower(username) = lower(?) ORDER BY last_seen_at DESC LIMIT 1"
+        if lock_needed:
+            with self._lock:
+                row = conn.execute(sql, (uname,)).fetchone()
+        else:
+            row = conn.execute(sql, (uname,)).fetchone()
+        return str(row["telegram_user_id"]) if row else None
 
     # ---------- Referrals ----------
     def record_referral_pending(self, referrer_user_id: str, referred_user_id: str) -> str:

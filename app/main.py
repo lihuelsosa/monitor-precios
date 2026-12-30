@@ -320,6 +320,7 @@ class SettingsPatch(BaseModel):
     tg_referral_needed: int | None = Field(default=None, ge=1, le=20)
     tg_referral_reward_days: int | None = Field(default=None, ge=1, le=60)
     tg_referral_max_rewards: int | None = Field(default=None, ge=1, le=20)
+    tg_notify_new_users: bool | None = None
     mp_payment_link: str | None = Field(default=None, max_length=400)
     mp_access_token: str | None = Field(default=None, max_length=300)
     whop_checkout_url: str | None = Field(default=None, max_length=400)
@@ -1050,6 +1051,12 @@ async def telegram_overview() -> dict[str, Any]:
         }
 
     return await asyncio.to_thread(_build)
+
+
+@app.get("/api/telegram/users")
+async def telegram_users(q: str = Query(default="", max_length=80), limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+    users = await asyncio.to_thread(db.find_bot_users, q, limit)
+    return {"users": users}
 
 
 @app.post("/api/telegram/check-setup")

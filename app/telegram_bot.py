@@ -24,7 +24,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("monitor-precios.telegram")
 
-_PUBLIC_COMMANDS: frozenset[str] = frozenset({"/start", "/vip", "/planes", "/mi_estado", "/invitar"})
+_PUBLIC_COMMANDS: frozenset[str] = frozenset({"/start", "/vip", "/planes", "/mi_estado", "/invitar", "/mi_id"})
+_MEMBER_STATUSES: frozenset[str] = frozenset({"member", "administrator", "creator"})
+_SOURCE_LABELS: dict[str, str] = {
+    "dm": "mensaje privado al bot",
+    "start": "/start en el bot",
+    "button": "botón del bot",
+    "payment": "pago",
+    "join_free": "entró al canal gratis",
+    "join_vip": "entró al canal VIP",
+    "join_request": "pidió unirse a un canal",
+    "group": "grupo",
+}
 _STARS_PAYLOAD_RE = re.compile(r"^vip_stars:(\d{5,15}):(\d+)$")
 _REF_START_RE = re.compile(r"^/start(?:@\w+)?\s+ref_(\d{5,15})$", re.I)
 _INVITE_START_RE = re.compile(r"^/start(?:@\w+)?\s+invitar$", re.I)
@@ -44,6 +55,28 @@ def _fmt_exp_ar(iso_str: str | None) -> str:
         return dt.astimezone(timezone(timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M")
     except ValueError:
         return str(iso_str)[:16]
+
+
+def _channel_matches(chat: dict[str, Any], configured: str) -> bool:
+    cfg = str(configured or "").strip()
+    if not cfg:
+        return False
+    if cfg.lstrip("-").isdigit():
+        return str(chat.get("id") or "") == cfg
+    return str(chat.get("username") or "").lower() == cfg.lstrip("@").lower()
+
+
+def _member_state(member: dict[str, Any]) -> str:
+    status = str((member or {}).get("status") or "").lower()
+    if status in _MEMBER_STATUSES or (status == "restricted" and member.get("is_member")):
+        return "member"
+    return status or "left"
+
+
+def format_bot_user(u: dict[str, Any]) -> str:
+    name = " ".join(filter(None, [u.get("first_name"), u.get("last_name")])).strip() or "Sin nombre"
+    handle = f" (@{u['username']})" if u.get("username") else ""
+    return f"{html.escape(name)}{html.escape(handle)}, ID <code>{html.escape(str(u.get('telegram_user_id')))}</code>"
 
 
 def is_public_command(raw_text: str) -> bool:
@@ -364,8 +397,9 @@ class TelegramCommandBot:
                 "/pausar o /reanudar — Controla el monitoreo\n"
                 "/vip_stats — Métricas de suscriptores, ingresos y cola\n"
                 "/vip_lista — Suscriptores VIP activos y recientes\n"
-                "/vip_alta <i>user_id</i> [dias] [nota] — Otorga VIP y envía link único\n"
-                "/vip_baja <i>user_id</i> — Expulsa del VIP y marca baja\n"
+                "/usuarios [<i>nombre o @usuario</i>] — Busca IDs de la gente que pasó por el bot o los canales\n"
+                "/vip_alta <i>user_id o @usuario</i> [dias] [nota] — Otorga VIP y envía link único\n"
+                "/vip_baja <i>user_id o @usuario</i> — Expulsa del VIP y marca baja\n"
                 "/difundir <i>alert_id</i> — Encola una alerta en VIP/Gratis"
             )
 
@@ -381,6 +415,18 @@ class TelegramCommandBot:
                 f"Enviados hoy: VIP {ms['sent_vip_today']}, Gratis {ms['sent_free_today']}\n"
                 f"Pendientes en cola: VIP {ms['pending_vip']}, Gratis {ms['pending_free']}"
             )
+
+        if cmd == "/usuarios":
+            users = self.db.find_bot_users(arg, limit=15)
+            if not users:
+                return "No encontré a nadie con ese dato." if arg else "Todavía no se registró nadie."
+            title = f"Usuarios que coinciden con {html.escape(arg)}" if arg else "Últimos usuarios"
+            lines = [f"<b>{title}</b>"]
+            for u in users:
+                src = _SOURCE_LABELS.get(str(u.get("last_source") or ""), str(u.get("last_source") or ""))
+                lines.append(f"{format_bot_user(u)}, {html.escape(src)}, visto {_fmt_exp_ar(u.get('last_seen_at'))}")
+            lines.append("\nTocá un ID para copiarlo y usalo con /vip_alta.")
+            return "\n".join(lines)
 
         if cmd == "/vip_lista":
             subs = self.db.list_subscribers(limit=15)
@@ -560,9 +606,22 @@ class TelegramCommandBot:
         if not parts:
             return False
         cmd = parts[0].split("@")[0].lower()
+        if cmd in ("/vip_alta", "/vip_baja") and len(parts) >= 2 and not parts[1].isdigit():
+            resolved = await asyncio.to_thread(self.db.resolve_bot_user_id, parts[1])
+            if not resolved:
+                await self._send(
+                    client,
+                    token,
+                    owner_chat,
+                    f"No tengo registrado a <code>{html.escape(parts[1])}</code>. Pedile que le mande /start al bot "
+                    "o que entre al canal, y probá de nuevo. También podés buscarlo con /usuarios.",
+                )
+                return True
+            parts[1] = resolved
+
         if cmd == "/vip_alta":
             if len(parts) < 2 or not parts[1].isdigit():
-                await self._send(client, token, owner_chat, "Usá: <code>/vip_alta 123456789 30 nota opcional</code>")
+                await self._send(client, token, owner_chat, "Usá: <code>/vip_alta 123456789 30 nota opcional</code> o <code>/vip_alta @usuario 30</code>")
                 return True
             if self.subscriptions is None:
                 await self._send(client, token, owner_chat, "Servicio de suscripciones no inicializado.")
@@ -647,6 +706,10 @@ class TelegramCommandBot:
                     )
                     return
 
+        if cmd == "/mi_id":
+            await self._send(client, token, chat_id, f"Tu ID de Telegram es <code>{html.escape(chat_id)}</code>")
+            return
+
         if cmd == "/mi_estado":
             msg, markup = await asyncio.to_thread(self.build_subscriber_status_message, chat_id, settings)
             await self._send(client, token, chat_id, msg, reply_markup=markup)
@@ -705,6 +768,37 @@ class TelegramCommandBot:
                     token,
                     owner_chat,
                     f"Aprobado: <code>{html.escape(uid)}</code> activo hasta {_fmt_exp_ar(sub.get('expires_at'))}.",
+                )
+                return
+            if action == "gift" and len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+                uid = parts[2]
+                days = max(1, min(365, int(parts[3])))
+                if self.subscriptions is None:
+                    await self._answer_callback(client, token, cb_id, "Servicio no disponible", show_alert=True)
+                    return
+                known = await asyncio.to_thread(self.db.find_bot_users, uid, 1)
+                u = known[0] if known else {}
+                full_name = " ".join(filter(None, [u.get("first_name"), u.get("last_name")])).strip()
+                res = await self.subscriptions.grant_vip_access(
+                    client,
+                    settings,
+                    telegram_user_id=uid,
+                    days=days,
+                    payment_provider="manual",
+                    username=str(u.get("username") or ""),
+                    full_name=full_name,
+                    notes="VIP de regalo desde aviso de nuevo usuario",
+                    send_dm=True,
+                    notify_owner=False,
+                )
+                sub = res.get("subscriber") or {}
+                await self._answer_callback(client, token, cb_id, "VIP otorgado")
+                await self._send(
+                    client,
+                    token,
+                    owner_chat,
+                    f"VIP activo para <code>{html.escape(uid)}</code> hasta {_fmt_exp_ar(sub.get('expires_at'))}. "
+                    f"DM enviado: {'sí' if res.get('dm_sent') else 'no'}.",
                 )
                 return
             if action == "reject" and len(parts) >= 3 and parts[2].isdigit():
@@ -904,6 +998,79 @@ class TelegramCommandBot:
             raw_meta={"payload": payload},
         )
 
+    async def _track_update(
+        self, client: httpx.AsyncClient, token: str, owner_chat: str, upd: dict[str, Any], settings: dict[str, Any]
+    ) -> None:
+        """Stores the ID of everyone who interacts with the bot or joins its channels, and pings the owner."""
+        free_cfg = str(settings.get("tg_free_channel_id") or "")
+        vip_cfg = str(settings.get("tg_vip_channel_id") or "")
+        records: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+
+        if "message" in upd:
+            msg = upd.get("message") or {}
+            chat = msg.get("chat") or {}
+            sender = msg.get("from") or {}
+            if str(chat.get("type") or "") == "private":
+                if msg.get("successful_payment"):
+                    src = "payment"
+                elif str(msg.get("text") or "").lower().startswith("/start"):
+                    src = "start"
+                else:
+                    src = "dm"
+                records.append((sender, src, {}))
+            else:
+                for member in msg.get("new_chat_members") or []:
+                    records.append((member, "group", {}))
+        elif "callback_query" in upd:
+            records.append(((upd.get("callback_query") or {}).get("from") or {}, "button", {}))
+        elif "pre_checkout_query" in upd:
+            records.append(((upd.get("pre_checkout_query") or {}).get("from") or {}, "payment", {}))
+        elif "chat_member" in upd:
+            cm = upd.get("chat_member") or {}
+            chat = cm.get("chat") or {}
+            new_member = cm.get("new_chat_member") or {}
+            user = new_member.get("user") or {}
+            state = _member_state(new_member)
+            was = _member_state(cm.get("old_chat_member") or {})
+            if _channel_matches(chat, vip_cfg):
+                src = "join_vip" if state == "member" and was != "member" else "vip_status"
+                records.append((user, src, {"vip_channel_status": state}))
+            elif _channel_matches(chat, free_cfg):
+                src = "join_free" if state == "member" and was != "member" else "free_status"
+                records.append((user, src, {"free_channel_status": state}))
+            else:
+                records.append((user, "group", {}))
+        elif "chat_join_request" in upd:
+            records.append(((upd.get("chat_join_request") or {}).get("from") or {}, "join_request", {}))
+
+        notify = bool(settings.get("tg_notify_new_users", True))
+        for user, src, extra in records:
+            if not user or user.get("is_bot"):
+                continue
+            row, is_new = await asyncio.to_thread(self.db.upsert_bot_user, user, source=src, **extra)
+            if not row:
+                continue
+            uid = str(row["telegram_user_id"])
+            if not (notify and owner_chat and uid != owner_chat and is_valid_telegram_token(token)):
+                continue
+            # Ping on first contact with the bot and on every VIP channel entry; free-channel joins are stored silently.
+            if not ((is_new and src in ("start", "dm", "button", "payment", "join_request")) or src == "join_vip"):
+                continue
+            label = "Entró al canal VIP" if src == "join_vip" else "Nuevo usuario en el bot"
+            days = max(1, int(settings.get("tg_vip_duration_days") or 30))
+            sub = await asyncio.to_thread(self.db.get_subscriber, uid)
+            rows: list[list[dict[str, str]]] = []
+            if not (sub and sub.get("status") == "active"):
+                rows.append([{"text": f"Dar VIP {days} días", "callback_data": f"owner:gift:{uid}:{days}"}])
+            await self._send(
+                client,
+                token,
+                owner_chat,
+                f"<b>{label}</b>\n{format_bot_user(row)}\nOrigen: {html.escape(_SOURCE_LABELS.get(src, src))}\n"
+                f"Alta manual: <code>/vip_alta {html.escape(uid)} {days}</code>",
+                reply_markup={"inline_keyboard": rows} if rows else None,
+            )
+
     async def _poll_loop(self) -> None:
         async with httpx.AsyncClient(timeout=35.0) as client:
             while not self._stop.is_set():
@@ -924,7 +1091,9 @@ class TelegramCommandBot:
                         params={
                             "timeout": 25,
                             "offset": self._offset,
-                            "allowed_updates": json.dumps(["message", "callback_query", "pre_checkout_query"]),
+                            "allowed_updates": json.dumps(
+                                ["message", "callback_query", "pre_checkout_query", "chat_member", "chat_join_request"]
+                            ),
                         },
                     )
                     if resp.status_code != 200:
@@ -938,6 +1107,14 @@ class TelegramCommandBot:
                     data = resp.json()
                     for upd in data.get("result") or []:
                         self._offset = max(self._offset, int(upd["update_id"]) + 1)
+
+                        try:
+                            await self._track_update(client, token, owner_chat, upd, settings)
+                        except Exception as exc:
+                            logger.warning("Telegram user tracking error: %s", redact_secrets(type(exc).__name__))
+
+                        if "chat_member" in upd or "chat_join_request" in upd:
+                            continue
 
                         if "pre_checkout_query" in upd:
                             await self._handle_pre_checkout(client, token, upd["pre_checkout_query"] or {})
