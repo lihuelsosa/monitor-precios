@@ -545,6 +545,51 @@ class TelegramMonetizationTests(unittest.TestCase):
         self.assertIn("555666777", self.bot.handle_command_text("/usuarios saad"))
         self.assertTrue(is_public_command("/mi_id"))
 
+    def test_whop_checkout_metadata_and_auto_grant_poll(self) -> None:
+        from app.country import COUNTRY
+
+        settings = self.db.update_settings(
+            {"whop_api_key": "apik_test_SECRET", "whop_plan_id": "plan_TEST123", "whop_company_id": "biz_TEST123"}
+        )
+        posted: list[dict] = []
+
+        async def _fake_post(url: str, json: dict | None = None, **_kwargs):
+            if url.endswith("/checkout_configurations"):
+                posted.append(json or {})
+                return _FakeResp(201, {"id": "ch_1", "purchase_url": "https://whop.com/checkout/ch_1/"})
+            if url.endswith("/createChatInviteLink"):
+                return _FakeResp(200, {"ok": True, "result": {"invite_link": "https://t.me/+vip"}})
+            return _FakeResp(200, {"ok": True, "result": True})
+
+        fake_client = AsyncMock()
+        fake_client.post.side_effect = _fake_post
+        co = asyncio.run(self.subs.create_whop_checkout(fake_client, settings, "444555666", "comprador"))
+        self.assertTrue(co["ok"])
+        meta = posted[0]["metadata"]
+        self.assertEqual(posted[0]["plan_id"], "plan_TEST123")
+        self.assertEqual(meta["telegram_user_id"], "444555666")
+        self.assertTrue(meta["vip_ref"].startswith(f"whopvip:{COUNTRY.code}:444555666:"))
+
+        paid = {"id": "pay_1", "status": "paid", "plan": {"id": "plan_TEST123"}, "usd_total": 5.99, "currency": "usd", "metadata": meta}
+        other_instance = {**paid, "id": "pay_2", "metadata": {**meta, "vip_ref": "whopvip:ZZ:444555666:1"}}
+        unpaid = {**paid, "id": "pay_3", "status": "open"}
+        other_plan = {**paid, "id": "pay_4", "plan": {"id": "plan_OTHER"}}
+
+        async def _fake_get(url: str, **_kwargs):
+            return _FakeResp(200, {"data": [paid, other_instance, unpaid, other_plan]})
+
+        fake_client.get.side_effect = _fake_get
+        self.assertEqual(asyncio.run(self.subs.poll_whop_paid_payments(fake_client, settings)), 1)
+        sub = self.db.get_subscriber("444555666")
+        self.assertEqual(sub["status"], "active")
+        self.assertEqual(sub["payment_provider"], "whop")
+        # Same payment again must not stack days
+        self.assertEqual(asyncio.run(self.subs.poll_whop_paid_payments(fake_client, settings)), 0)
+
+        text, markup = self.bot.build_plans_message(settings)
+        cbs = [b.get("callback_data") for row in markup["inline_keyboard"] for b in row]
+        self.assertIn("sub:buy_whop", cbs)
+
     def test_api_masks_mp_token_and_enforces_csrf(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_api:
             os.environ["MONITOR_TEST_MODE"] = "1"

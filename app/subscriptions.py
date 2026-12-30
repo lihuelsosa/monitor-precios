@@ -21,6 +21,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger("monitor-precios.subscriptions")
 
 MP_VIP_REF_RE = re.compile(r"^mpvip:(\d{5,15}):(\d+)$")
+WHOP_VIP_REF_RE = re.compile(r"^whopvip:([A-Z]{2}):(\d{5,15}):(\d+)$")
+WHOP_API_BASE = "https://api.whop.com/api/v1"
+_WHOP_PAID_STATUSES = frozenset({"paid", "succeeded", "completed"})
+
+
+def _whop_list(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [p for p in payload if isinstance(p, dict)]
+    if isinstance(payload, dict):
+        for key in ("data", "payments", "results", "items"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [p for p in val if isinstance(p, dict)]
+    return []
+
+
+def _whop_amount(pmt: dict[str, Any]) -> float:
+    for key in ("usd_total", "total", "final_amount", "amount", "subtotal"):
+        try:
+            v = float(pmt.get(key) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            return v
+    return 0.0
 
 
 def _format_date_ar(iso_str: str | None) -> str:
@@ -408,6 +433,124 @@ class SubscriptionService:
                 granted += 1
         return granted
 
+    async def create_whop_checkout(
+        self,
+        client: httpx.AsyncClient,
+        settings: dict[str, Any],
+        telegram_user_id: str,
+        username: str = "",
+    ) -> dict[str, Any]:
+        """Per-user Whop checkout carrying the Telegram ID in metadata, so the poller can grant VIP automatically."""
+        api_key = str(settings.get("whop_api_key") or "").strip()
+        plan_id = str(settings.get("whop_plan_id") or "").strip()
+        if not (api_key and plan_id):
+            return {"ok": False, "error": "Whop API no está configurado"}
+        uid = str(telegram_user_id).strip()
+        days = max(1, int(settings.get("tg_vip_duration_days") or 30))
+        ref = f"whopvip:{COUNTRY.code}:{uid}:{int(time.time())}"
+        body: dict[str, Any] = {
+            "plan_id": plan_id,
+            "metadata": {
+                "vip_ref": ref,
+                "telegram_user_id": uid,
+                "username": str(username or "").lstrip("@"),
+                "days": str(days),
+                "instance": COUNTRY.code,
+            },
+        }
+        bot_user = str(settings.get("tg_bot_username") or "").strip().lstrip("@")
+        if re.fullmatch(r"[A-Za-z0-9_]{5,32}", bot_user):
+            body["redirect_url"] = f"https://t.me/{bot_user}"
+        try:
+            resp = await client.post(
+                f"{WHOP_API_BASE}/checkout_configurations",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=body,
+                timeout=15.0,
+                follow_redirects=False,
+            )
+            data = resp.json() if (resp.text or "").strip() else {}
+            url = sanitize_http_url(str((data or {}).get("purchase_url") or ""), reject_private=True)
+            if resp.status_code in (200, 201) and url.startswith("https://"):
+                return {"ok": True, "purchase_url": url, "vip_ref": ref}
+            logger.warning("Whop checkout HTTP %s: %s", resp.status_code, redact_secrets(resp.text[:200]))
+            return {"ok": False, "error": f"Whop respondió HTTP {resp.status_code}"}
+        except Exception as exc:
+            logger.warning("Whop checkout error: %s", redact_secrets(type(exc).__name__))
+            return {"ok": False, "error": "No se pudo conectar con Whop"}
+
+    async def fetch_whop_payments(self, client: httpx.AsyncClient, settings: dict[str, Any]) -> list[dict[str, Any]] | None:
+        api_key = str(settings.get("whop_api_key") or "").strip()
+        company_id = str(settings.get("whop_company_id") or "").strip()
+        if not api_key:
+            return None
+        headers = {"Authorization": f"Bearer {api_key}"}
+        base_params: dict[str, Any] = {"first": 25, "direction": "desc"}
+        attempts = [{**base_params, "company_id": company_id}, {**base_params, "account_id": company_id}] if company_id else [base_params]
+        for params in attempts:
+            try:
+                resp = await client.get(
+                    f"{WHOP_API_BASE}/payments", headers=headers, params=params, timeout=15.0, follow_redirects=False
+                )
+            except Exception as exc:
+                logger.warning("Whop poll error: %s", redact_secrets(type(exc).__name__))
+                return None
+            if resp.status_code == 200:
+                return _whop_list(resp.json())
+            if resp.status_code not in (400, 422):
+                logger.warning("Whop poll HTTP %s: %s", resp.status_code, redact_secrets(resp.text[:200]))
+                return None
+        logger.warning("Whop poll rejected query params")
+        return None
+
+    async def poll_whop_paid_payments(self, client: httpx.AsyncClient, settings: dict[str, Any]) -> int:
+        plan_id = str(settings.get("whop_plan_id") or "").strip()
+        payments = await self.fetch_whop_payments(client, settings)
+        if not payments:
+            return 0
+        default_days = max(1, int(settings.get("tg_vip_duration_days") or 30))
+        granted = 0
+        for pmt in payments:
+            meta = pmt.get("metadata") if isinstance(pmt.get("metadata"), dict) else {}
+            m = WHOP_VIP_REF_RE.match(str(meta.get("vip_ref") or "").strip())
+            # Only payments created by this instance's bot: same country tag and same plan.
+            if not m or m.group(1) != COUNTRY.code:
+                continue
+            status = str(pmt.get("status") or "").lower()
+            substatus = str(pmt.get("substatus") or "").lower()
+            if status not in _WHOP_PAID_STATUSES and substatus not in _WHOP_PAID_STATUSES:
+                continue
+            if bool(pmt.get("refunded_at")) or substatus in ("refunded", "disputed"):
+                continue
+            plan = pmt.get("plan") if isinstance(pmt.get("plan"), dict) else {}
+            pmt_plan = str(plan.get("id") or pmt.get("plan_id") or "").strip()
+            if plan_id and pmt_plan and pmt_plan != plan_id:
+                continue
+            payment_id = str(pmt.get("id") or "").strip()
+            if not payment_id or await asyncio.to_thread(self.db.has_payment_event, "whop", payment_id):
+                continue
+            uid = m.group(2)
+            try:
+                days = max(1, min(365, int(meta.get("days") or default_days)))
+            except (TypeError, ValueError):
+                days = default_days
+            res = await self.grant_vip_access(
+                client,
+                settings,
+                telegram_user_id=uid,
+                days=days,
+                payment_provider="whop",
+                payment_ref=payment_id,
+                amount_paid=_whop_amount(pmt),
+                currency=str(pmt.get("currency") or "USD").upper()[:3],
+                username=str(meta.get("username") or "").lstrip("@"),
+                notes="Whop auto",
+                raw_meta={"vip_ref": meta.get("vip_ref"), "status": status, "substatus": substatus},
+            )
+            if res.get("ok") and not res.get("already_processed"):
+                granted += 1
+        return granted
+
     async def run_expiry_sweep(self, client: httpx.AsyncClient, settings: dict[str, Any]) -> dict[str, int]:
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.isoformat(timespec="seconds")
@@ -511,6 +654,8 @@ class SubscriptionService:
                     settings = self.db.get_settings()
                     if settings.get("mp_access_token"):
                         await self.poll_mp_approved_payments(client, settings)
+                    if settings.get("whop_api_key") and settings.get("whop_plan_id"):
+                        await self.poll_whop_paid_payments(client, settings)
                     now_m = time.monotonic()
                     if (
                         is_valid_telegram_token(str(settings.get("telegram_bot_token") or ""))

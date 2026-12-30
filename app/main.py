@@ -81,6 +81,7 @@ SECRET_SETTING_KEYS: tuple[str, ...] = (
     "telegram_bot_token",
     "discord_webhook_url",
     "mp_access_token",
+    "whop_api_key",
     "ml_client_secret",
     "ml_access_token",
     "ml_refresh_token",
@@ -326,6 +327,10 @@ class SettingsPatch(BaseModel):
     mp_payment_link: str | None = Field(default=None, max_length=400)
     mp_access_token: str | None = Field(default=None, max_length=300)
     whop_checkout_url: str | None = Field(default=None, max_length=400)
+    whop_api_key: str | None = Field(default=None, max_length=300)
+    whop_company_id: str | None = Field(default=None, pattern=r"^(biz_[A-Za-z0-9]{4,40})?$")
+    whop_plan_id: str | None = Field(default=None, pattern=r"^(plan_[A-Za-z0-9]{4,40})?$")
+    whop_price_usd: float | None = Field(default=None, ge=0, le=10_000)
     discord_enabled: bool | None = None
     discord_webhook_url: str | None = Field(default=None, max_length=300)
     ml_client_id: str | None = Field(default=None, max_length=80)
@@ -338,6 +343,7 @@ class SettingsPatch(BaseModel):
     clear_telegram_bot_token: bool = False
     clear_discord_webhook_url: bool = False
     clear_mp_access_token: bool = False
+    clear_whop_api_key: bool = False
     clear_ml_client_secret: bool = False
     clear_ml_access_token: bool = False
     clear_ml_refresh_token: bool = False

@@ -229,6 +229,9 @@ class TelegramCommandBot:
         whop_url = sanitize_http_url(str(settings.get("whop_checkout_url") or ""), reject_private=True)
 
         price_line = f"Plan {days} días: <b>{html.escape(format_currency(price_ars, currency))}</b>"
+        whop_usd = float(settings.get("whop_price_usd") or 0.0)
+        if whop_usd > 0 and str(settings.get("whop_plan_id") or "").strip():
+            price_line += f" o <b>US$ {whop_usd:g}</b> con tarjeta"
         if stars > 0:
             price_line += f" o <b>{stars} Stars</b>"
 
@@ -248,7 +251,10 @@ class TelegramCommandBot:
             rows.append(
                 [{"text": f"Pagar con Telegram Stars ({stars} Stars)", "callback_data": "sub:buy_stars"}]
             )
-        if whop_url and whop_url.startswith("https://"):
+        whop_api_ready = bool(str(settings.get("whop_api_key") or "").strip() and str(settings.get("whop_plan_id") or "").strip())
+        if whop_api_ready:
+            rows.append([{"text": "Pagar con tarjeta en USD (Whop)", "callback_data": "sub:buy_whop"}])
+        elif whop_url and whop_url.startswith("https://"):
             rows.append([{"text": "Pagar en USD (Whop)", "url": whop_url}])
         if settings.get("tg_referral_enabled", True) and str(settings.get("tg_bot_username") or "").strip():
             rdays = max(1, int(settings.get("tg_referral_reward_days") or 7))
@@ -865,6 +871,42 @@ class TelegramCommandBot:
             ok = await self._send_stars_invoice(client, token, sender_id, settings)
             if not ok:
                 await self._send(client, token, sender_id, "Los pagos con Telegram Stars no están disponibles en este momento.")
+            return
+
+        if data == "sub:buy_whop":
+            await self._answer_callback(client, token, cb_id)
+            days = max(1, int(settings.get("tg_vip_duration_days") or 30))
+            if self.subscriptions is not None:
+                co = await self.subscriptions.create_whop_checkout(client, settings, sender_id, str(sender.get("username") or ""))
+                if co.get("ok"):
+                    await self._send(
+                        client,
+                        token,
+                        sender_id,
+                        (
+                            f"<b>Pago con tarjeta por Whop ({days} días)</b>\n\n"
+                            "Abrí el botón para pagar. El enlace es personal: cuando se acredite, tu acceso VIP y el enlace único "
+                            "al canal llegan solos en un par de minutos."
+                        ),
+                        reply_markup={"inline_keyboard": [[{"text": "Pagar con Whop", "url": co["purchase_url"]}]]},
+                    )
+                    return
+            fallback = sanitize_http_url(str(settings.get("whop_checkout_url") or ""), reject_private=True)
+            if fallback.startswith("https://"):
+                await self._send(
+                    client,
+                    token,
+                    sender_id,
+                    "<b>Pago por Whop</b>\n\nCuando termines, tocá <b>Ya pagué, avisar para activar</b>.",
+                    reply_markup={
+                        "inline_keyboard": [
+                            [{"text": "Abrir Whop", "url": fallback}],
+                            [{"text": "Ya pagué, avisar para activar", "callback_data": "sub:paid_manual"}],
+                        ]
+                    },
+                )
+                return
+            await self._send(client, token, sender_id, "Los pagos con Whop no están disponibles en este momento.")
             return
 
         if data == "sub:buy_mp":
