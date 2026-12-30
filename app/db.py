@@ -500,6 +500,58 @@ class Database:
                 reason TEXT DEFAULT 'Falso positivo',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS broadcast_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alert_id INTEGER NOT NULL,
+                channel_kind TEXT NOT NULL,
+                product_key TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                scheduled_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER DEFAULT 0,
+                telegram_message_id INTEGER,
+                error_message TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                sent_at TEXT,
+                UNIQUE(alert_id, channel_kind)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bqueue_due ON broadcast_queue(status, scheduled_at);
+            CREATE INDEX IF NOT EXISTS idx_bqueue_sent ON broadcast_queue(channel_kind, status, sent_at DESC);
+
+            CREATE TABLE IF NOT EXISTS subscribers (
+                telegram_user_id TEXT PRIMARY KEY,
+                username TEXT DEFAULT '',
+                full_name TEXT DEFAULT '',
+                plan TEXT DEFAULT 'vip_monthly',
+                status TEXT NOT NULL DEFAULT 'active',
+                payment_provider TEXT NOT NULL DEFAULT 'manual',
+                payment_ref TEXT DEFAULT '',
+                amount_paid REAL DEFAULT 0,
+                currency TEXT DEFAULT 'ARS',
+                started_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                invite_link TEXT DEFAULT '',
+                notified_expiring INTEGER DEFAULT 0,
+                notes TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_subscribers_status_exp ON subscribers(status, expires_at);
+
+            CREATE TABLE IF NOT EXISTS payment_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                payment_ref TEXT NOT NULL,
+                telegram_user_id TEXT NOT NULL,
+                amount REAL NOT NULL DEFAULT 0,
+                currency TEXT NOT NULL DEFAULT 'ARS',
+                days_granted INTEGER NOT NULL DEFAULT 30,
+                raw_meta_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                UNIQUE(provider, payment_ref)
+            );
             """
         )
         self._conn.commit()
@@ -1817,3 +1869,434 @@ class Database:
             res = _query()
         self._stats_cache = (now, res)
         return res
+
+    # ---------- Telegram Monetization: Alerts, Broadcast Queue & Subscribers ----------
+    def get_alert(self, alert_id: int) -> dict[str, Any] | None:
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT * FROM alerts WHERE id = ?"
+        if lock_needed:
+            with self._lock:
+                row = conn.execute(sql, (int(alert_id),)).fetchone()
+                return dict(row) if row else None
+        row = conn.execute(sql, (int(alert_id),)).fetchone()
+        return dict(row) if row else None
+
+    def enqueue_broadcast(
+        self,
+        alert_id: int,
+        channel_kind: str,
+        product_key: str,
+        payload_dict: dict[str, Any],
+        scheduled_at: str,
+    ) -> dict[str, Any] | None:
+        now = utcnow_iso()
+        payload_json = json.dumps(payload_dict, ensure_ascii=False)
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO broadcast_queue (
+                        alert_id, channel_kind, product_key, payload_json,
+                        scheduled_at, status, attempts, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)
+                    """,
+                    (int(alert_id), str(channel_kind), str(product_key), payload_json, str(scheduled_at), now),
+                )
+                if not cur.rowcount:
+                    return None
+                row = self._conn.execute(
+                    "SELECT * FROM broadcast_queue WHERE id = ?", (int(cur.lastrowid),)
+                ).fetchone()
+                return dict(row) if row else None
+
+    def list_due_broadcasts(self, now_iso: str, limit: int = 20) -> list[dict[str, Any]]:
+        conn, lock_needed = self._get_read_conn()
+        sql = (
+            "SELECT * FROM broadcast_queue WHERE status = 'pending' AND scheduled_at <= ? "
+            "ORDER BY scheduled_at ASC, id ASC LIMIT ?"
+        )
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, (str(now_iso), int(limit))).fetchall()]
+        return [dict(r) for r in conn.execute(sql, (str(now_iso), int(limit))).fetchall()]
+
+    def mark_broadcast_status(
+        self,
+        queue_id: int,
+        status: str,
+        *,
+        message_id: int | None = None,
+        error_message: str = "",
+        increment_attempts: bool = True,
+    ) -> None:
+        now = utcnow_iso()
+        sent_at = now if status == "sent" else None
+        inc = 1 if increment_attempts else 0
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE broadcast_queue
+                    SET status = ?,
+                        attempts = attempts + ?,
+                        telegram_message_id = COALESCE(?, telegram_message_id),
+                        error_message = ?,
+                        sent_at = COALESCE(?, sent_at)
+                    WHERE id = ?
+                    """,
+                    (str(status), inc, message_id, str(error_message)[:500], sent_at, int(queue_id)),
+                )
+
+    def reschedule_broadcast_now(self, queue_id: int, now_iso: str) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE broadcast_queue SET scheduled_at = ? WHERE id = ? AND status = 'pending'",
+                    (str(now_iso), int(queue_id)),
+                )
+            return bool(cur.rowcount)
+
+    def cancel_broadcast(self, queue_id: int) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE broadcast_queue SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
+                    (int(queue_id),),
+                )
+            return bool(cur.rowcount)
+
+    def count_sent_broadcasts_since(self, channel_kind: str, since_iso: str) -> int:
+        conn, lock_needed = self._get_read_conn()
+        sql = (
+            "SELECT COUNT(*) AS c FROM broadcast_queue "
+            "WHERE channel_kind = ? AND status = 'sent' AND sent_at >= ?"
+        )
+        if lock_needed:
+            with self._lock:
+                return int(conn.execute(sql, (str(channel_kind), str(since_iso))).fetchone()["c"] or 0)
+        return int(conn.execute(sql, (str(channel_kind), str(since_iso))).fetchone()["c"] or 0)
+
+    def list_broadcast_queue(self, limit: int = 80, channel_kind: str = "") -> list[dict[str, Any]]:
+        conn, lock_needed = self._get_read_conn()
+        if channel_kind:
+            sql = "SELECT * FROM broadcast_queue WHERE channel_kind = ? ORDER BY id DESC LIMIT ?"
+            params: tuple[Any, ...] = (str(channel_kind), int(limit))
+        else:
+            sql = "SELECT * FROM broadcast_queue ORDER BY id DESC LIMIT ?"
+            params = (int(limit),)
+        if lock_needed:
+            with self._lock:
+                rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        for r in rows:
+            try:
+                p = json.loads(r.get("payload_json") or "{}")
+            except json.JSONDecodeError:
+                p = {}
+            alert_p = p.get("alert") if isinstance(p, dict) else {}
+            if not isinstance(alert_p, dict):
+                alert_p = {}
+            r["title"] = str(alert_p.get("title") or "")
+            r["store_name"] = str(alert_p.get("store_name") or "")
+            r["score"] = int(alert_p.get("score") or 0)
+            r["drop_pct"] = float(alert_p.get("drop_pct") or 0.0)
+            r["price"] = float(alert_p.get("price") or 0.0)
+        return rows
+
+    def has_payment_event(self, provider: str, payment_ref: str) -> bool:
+        if not payment_ref:
+            return False
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT 1 FROM payment_events WHERE provider = ? AND payment_ref = ? LIMIT 1"
+        if lock_needed:
+            with self._lock:
+                return conn.execute(sql, (str(provider), str(payment_ref))).fetchone() is not None
+        return conn.execute(sql, (str(provider), str(payment_ref))).fetchone() is not None
+
+    def upsert_subscriber_grant(
+        self,
+        telegram_user_id: str,
+        *,
+        days: int,
+        payment_provider: str,
+        payment_ref: str = "",
+        amount_paid: float = 0.0,
+        currency: str = "ARS",
+        username: str = "",
+        full_name: str = "",
+        invite_link: str = "",
+        notes: str = "",
+        raw_meta: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        uid = str(telegram_user_id).strip()
+        grant_days = max(1, int(days))
+        provider = str(payment_provider or "manual").strip()
+        ref = str(payment_ref or "").strip()
+        curr = str(currency or "ARS").strip().upper()
+        amt = float(amount_paid or 0.0)
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="seconds")
+        meta_json = json.dumps(raw_meta or {}, ensure_ascii=False)
+
+        with self._lock:
+            with self._conn:
+                if ref:
+                    cur = self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO payment_events (
+                            provider, payment_ref, telegram_user_id, amount, currency,
+                            days_granted, raw_meta_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (provider, ref, uid, amt, curr, grant_days, meta_json, now_iso),
+                    )
+                    if not cur.rowcount:
+                        existing = self._conn.execute(
+                            "SELECT * FROM subscribers WHERE telegram_user_id = ?", (uid,)
+                        ).fetchone()
+                        return (dict(existing) if existing else {"telegram_user_id": uid}), False
+                else:
+                    synth_ref = f"manual:{uid}:{int(now_dt.timestamp() * 1000)}"
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO payment_events (
+                            provider, payment_ref, telegram_user_id, amount, currency,
+                            days_granted, raw_meta_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (provider, synth_ref, uid, amt, curr, grant_days, meta_json, now_iso),
+                    )
+
+                existing_row = self._conn.execute(
+                    "SELECT * FROM subscribers WHERE telegram_user_id = ?", (uid,)
+                ).fetchone()
+
+                base_dt = now_dt
+                started_at = now_iso
+                final_username = str(username or "").strip().lstrip("@")
+                final_full_name = str(full_name or "").strip()
+                final_invite = str(invite_link or "").strip()
+                final_notes = str(notes or "").strip()
+
+                if existing_row:
+                    started_at = str(existing_row["started_at"] or now_iso)
+                    if not final_username:
+                        final_username = str(existing_row["username"] or "")
+                    if not final_full_name:
+                        final_full_name = str(existing_row["full_name"] or "")
+                    if not final_invite:
+                        final_invite = str(existing_row["invite_link"] or "")
+                    if not final_notes:
+                        final_notes = str(existing_row["notes"] or "")
+                    if existing_row["status"] == "active" and existing_row["expires_at"]:
+                        try:
+                            cur_exp = datetime.fromisoformat(str(existing_row["expires_at"]).replace("Z", "+00:00"))
+                            if cur_exp.tzinfo is None:
+                                cur_exp = cur_exp.replace(tzinfo=timezone.utc)
+                            if cur_exp > now_dt:
+                                base_dt = cur_exp
+                        except ValueError:
+                            base_dt = now_dt
+
+                new_exp_iso = (base_dt + timedelta(days=grant_days)).isoformat(timespec="seconds")
+
+                self._conn.execute(
+                    """
+                    INSERT INTO subscribers (
+                        telegram_user_id, username, full_name, plan, status,
+                        payment_provider, payment_ref, amount_paid, currency,
+                        started_at, expires_at, invite_link, notified_expiring,
+                        notes, updated_at
+                    ) VALUES (?, ?, ?, 'vip_monthly', 'active', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    ON CONFLICT(telegram_user_id) DO UPDATE SET
+                        username = excluded.username,
+                        full_name = excluded.full_name,
+                        status = 'active',
+                        payment_provider = excluded.payment_provider,
+                        payment_ref = excluded.payment_ref,
+                        amount_paid = excluded.amount_paid,
+                        currency = excluded.currency,
+                        expires_at = excluded.expires_at,
+                        invite_link = excluded.invite_link,
+                        notified_expiring = 0,
+                        notes = excluded.notes,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        uid,
+                        final_username,
+                        final_full_name,
+                        provider,
+                        ref,
+                        amt,
+                        curr,
+                        started_at,
+                        new_exp_iso,
+                        final_invite,
+                        final_notes,
+                        now_iso,
+                    ),
+                )
+                saved = self._conn.execute(
+                    "SELECT * FROM subscribers WHERE telegram_user_id = ?", (uid,)
+                ).fetchone()
+                return dict(saved), True
+
+    def get_subscriber(self, telegram_user_id: str) -> dict[str, Any] | None:
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT * FROM subscribers WHERE telegram_user_id = ?"
+        if lock_needed:
+            with self._lock:
+                row = conn.execute(sql, (str(telegram_user_id).strip(),)).fetchone()
+                return dict(row) if row else None
+        row = conn.execute(sql, (str(telegram_user_id).strip(),)).fetchone()
+        return dict(row) if row else None
+
+    def list_subscribers(self, status: str = "", limit: int = 200) -> list[dict[str, Any]]:
+        conn, lock_needed = self._get_read_conn()
+        if status:
+            sql = "SELECT * FROM subscribers WHERE status = ? ORDER BY updated_at DESC LIMIT ?"
+            params: tuple[Any, ...] = (str(status), int(limit))
+        else:
+            sql = "SELECT * FROM subscribers ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END, expires_at DESC LIMIT ?"
+            params = (int(limit),)
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, params).fetchall()]
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def set_subscriber_invite_link(self, telegram_user_id: str, invite_link: str) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE subscribers SET invite_link = ?, updated_at = ? WHERE telegram_user_id = ?",
+                    (str(invite_link or "").strip(), utcnow_iso(), str(telegram_user_id).strip()),
+                )
+
+    def set_subscriber_status(
+        self, telegram_user_id: str, status: str, notes: str | None = None
+    ) -> dict[str, Any] | None:
+        uid = str(telegram_user_id).strip()
+        with self._lock:
+            with self._conn:
+                if notes is not None:
+                    self._conn.execute(
+                        "UPDATE subscribers SET status = ?, notes = ?, updated_at = ? WHERE telegram_user_id = ?",
+                        (str(status), str(notes)[:300], utcnow_iso(), uid),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE subscribers SET status = ?, updated_at = ? WHERE telegram_user_id = ?",
+                        (str(status), utcnow_iso(), uid),
+                    )
+            row = self._conn.execute("SELECT * FROM subscribers WHERE telegram_user_id = ?", (uid,)).fetchone()
+            return dict(row) if row else None
+
+    def list_expiring_subscribers(self, horizon_iso: str, now_iso: str) -> list[dict[str, Any]]:
+        conn, lock_needed = self._get_read_conn()
+        sql = (
+            "SELECT * FROM subscribers "
+            "WHERE status = 'active' AND notified_expiring = 0 AND expires_at > ? AND expires_at <= ? "
+            "ORDER BY expires_at ASC"
+        )
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, (str(now_iso), str(horizon_iso))).fetchall()]
+        return [dict(r) for r in conn.execute(sql, (str(now_iso), str(horizon_iso))).fetchall()]
+
+    def mark_subscriber_expiring_notified(self, telegram_user_id: str) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE subscribers SET notified_expiring = 1, updated_at = ? WHERE telegram_user_id = ?",
+                    (utcnow_iso(), str(telegram_user_id).strip()),
+                )
+
+    def list_expired_active_subscribers(self, now_iso: str) -> list[dict[str, Any]]:
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT * FROM subscribers WHERE status = 'active' AND expires_at <= ? ORDER BY expires_at ASC"
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, (str(now_iso),)).fetchall()]
+        return [dict(r) for r in conn.execute(sql, (str(now_iso),)).fetchall()]
+
+    def get_monetization_stats(self) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="seconds")
+        horizon_48h = (now_dt + timedelta(hours=48)).isoformat(timespec="seconds")
+        since_30d = (now_dt - timedelta(days=30)).isoformat(timespec="seconds")
+        since_24h = (now_dt - timedelta(hours=24)).isoformat(timespec="seconds")
+        conn, lock_needed = self._get_read_conn()
+
+        def _query() -> dict[str, Any]:
+            active_count = int(
+                conn.execute("SELECT COUNT(*) AS c FROM subscribers WHERE status = 'active'").fetchone()["c"] or 0
+            )
+            expiring_48h = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM subscribers "
+                    "WHERE status = 'active' AND expires_at > ? AND expires_at <= ?",
+                    (now_iso, horizon_48h),
+                ).fetchone()["c"]
+                or 0
+            )
+            expired_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM subscribers WHERE status IN ('expired', 'revoked')"
+                ).fetchone()["c"]
+                or 0
+            )
+            rev_rows = conn.execute(
+                "SELECT currency, SUM(amount) AS total FROM payment_events "
+                "WHERE created_at >= ? AND amount > 0 GROUP BY currency",
+                (since_30d,),
+            ).fetchall()
+            revenue_30d: dict[str, float] = {"ARS": 0.0, "USD": 0.0, "XTR": 0.0}
+            for r in rev_rows:
+                curr = str(r["currency"] or "ARS").upper()
+                revenue_30d[curr] = round(float(r["total"] or 0.0), 2)
+
+            pending_free = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM broadcast_queue WHERE channel_kind = 'free' AND status = 'pending'"
+                ).fetchone()["c"]
+                or 0
+            )
+            pending_vip = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM broadcast_queue WHERE channel_kind = 'vip' AND status = 'pending'"
+                ).fetchone()["c"]
+                or 0
+            )
+            sent_vip_today = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM broadcast_queue "
+                    "WHERE channel_kind = 'vip' AND status = 'sent' AND sent_at >= ?",
+                    (since_24h,),
+                ).fetchone()["c"]
+                or 0
+            )
+            sent_free_today = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM broadcast_queue "
+                    "WHERE channel_kind = 'free' AND status = 'sent' AND sent_at >= ?",
+                    (since_24h,),
+                ).fetchone()["c"]
+                or 0
+            )
+            return {
+                "active_subscribers": active_count,
+                "expiring_48h": expiring_48h,
+                "expired_subscribers": expired_count,
+                "revenue_30d": revenue_30d,
+                "pending_free": pending_free,
+                "pending_vip": pending_vip,
+                "sent_vip_today": sent_vip_today,
+                "sent_free_today": sent_free_today,
+            }
+
+        if lock_needed:
+            with self._lock:
+                return _query()
+        return _query()

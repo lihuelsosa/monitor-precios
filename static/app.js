@@ -22,6 +22,7 @@ let _sharedAudioCtx = null;
 const SECRET_KEYS = [
   "telegram_bot_token",
   "discord_webhook_url",
+  "mp_access_token",
   "ml_client_secret",
   "ml_access_token",
   "ml_refresh_token",
@@ -267,6 +268,7 @@ function switchTab(tab) {
   if (tab === "changes") loadChanges();
   if (tab === "explorer") loadExplorer();
   if (tab === "watchlist") loadWatchRules();
+  if (tab === "telegram") loadTelegramPanel();
   if (tab === "settings") {
     loadStatus();
     loadSettings();
@@ -557,6 +559,7 @@ async function loadAlerts() {
               <a class="btn btn-primary btn-sm" href="${esc(prodUrl)}" target="_blank" rel="noopener">Abrir</a>
               ${cartBtn}
               <button class="btn btn-sm" data-compare="${esc(a.product_key)}">Comparar</button>
+              <button class="btn btn-sm" data-broadcast-vip="${a.id}">Difundir a VIP</button>
               <button class="btn btn-sm btn-danger" data-ignore-key="${esc(a.product_key)}" data-ignore-title="${esc(a.title)}" data-ignore-store="${esc(a.store_name)}">Ignorar</button>
               ${a.acknowledged ? "" : `<button class="btn btn-sm" data-ack="${a.id}">Vista</button>`}
             </div>
@@ -576,6 +579,27 @@ async function loadAlerts() {
 
   box.querySelectorAll("[data-compare]").forEach((btn) => {
     btn.addEventListener("click", () => openProductModal(btn.dataset.compare));
+  });
+
+  box.querySelectorAll("[data-broadcast-vip]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/telegram/broadcast/${btn.dataset.broadcastVip}`, {
+          method: "POST",
+          body: JSON.stringify({ channel_kind: "vip" }),
+        });
+        if (res.enqueued?.vip) {
+          showCornerToast("Encolada en VIP", "Se publicará en el canal VIP en segundos.");
+        } else {
+          showCornerToast("Sin encolar", "Revisá que el canal VIP esté activo y la alerta no haya sido enviada ya.");
+        }
+      } catch (err) {
+        showCornerToast("Error al difundir", err.message, "", true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 
   bindIgnoreButtons(box, () => {
@@ -1227,6 +1251,341 @@ async function loadIgnoredProducts() {
     });
   } catch (_) {}
 }
+
+// ---------- Telegram VIP Monetization Panel ----------
+function fmtRevenueSummary(rev) {
+  const parts = [];
+  const ars = Number(rev?.ARS || 0);
+  const usd = Number(rev?.USD || 0);
+  const xtr = Number(rev?.XTR || 0);
+  if (ars > 0) parts.push(fmtARS(ars));
+  if (usd > 0) parts.push(`US$ ${Math.round(usd).toLocaleString("es-AR")}`);
+  if (xtr > 0) parts.push(`${Math.round(xtr)} Stars`);
+  return parts.length ? parts.join(", ") : "$0";
+}
+
+function fmtShortDate(iso) {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+async function loadTelegramPanel() {
+  let settingsRes, overview;
+  try {
+    [settingsRes, overview] = await Promise.all([
+      api("/api/settings"),
+      api("/api/telegram/overview"),
+    ]);
+  } catch (err) {
+    showCornerToast("Error al cargar Telegram VIP", err.message, "", true);
+    return;
+  }
+
+  const s = settingsRes.settings || {};
+  document.getElementById("tgBizBrand").value = s.broadcast_brand_name || "Cazador de Precios AR";
+  document.getElementById("tgBizRegion").value = s.broadcast_region || "AR";
+  document.getElementById("tgBizCurrency").value = s.broadcast_currency || "ARS";
+  document.getElementById("tgVipEnabled").checked = !!s.tg_vip_enabled;
+  document.getElementById("tgVipChannelId").value = s.tg_vip_channel_id || "";
+  document.getElementById("tgVipMinScore").value = s.tg_vip_min_score ?? 75;
+  document.getElementById("tgFreeEnabled").checked = !!s.tg_free_enabled;
+  document.getElementById("tgFreeChannelId").value = s.tg_free_channel_id || "";
+  document.getElementById("tgFreeDelay").value = s.tg_free_delay_minutes ?? 20;
+  document.getElementById("tgFreeMinScore").value = s.tg_free_min_score ?? 78;
+  document.getElementById("tgFreeMaxPerHour").value = s.tg_free_max_per_hour ?? 6;
+  document.getElementById("tgVipCtaUrl").value = s.tg_vip_cta_url || "";
+  document.getElementById("tgPublicBotEnabled").checked = !!s.tg_public_bot_enabled;
+  document.getElementById("tgBotUsername").value = s.tg_bot_username || "";
+  document.getElementById("tgVipPriceArs").value = s.tg_vip_price_ars ?? 9900;
+  document.getElementById("tgVipPriceStars").value = s.tg_vip_price_stars ?? 450;
+  document.getElementById("tgVipDurationDays").value = s.tg_vip_duration_days ?? 30;
+  document.getElementById("tgMpLink").value = s.mp_payment_link || "";
+  document.getElementById("tgWhopUrl").value = s.whop_checkout_url || "";
+  setSecretFieldState("tgMpAccessToken", !!s.has_mp_access_token, s.mp_access_token_preview, "APP_USR-...");
+
+  const st = overview.stats || {};
+  document.getElementById("tgStatActive").textContent = String(st.active_subscribers || 0);
+  document.getElementById("tgStatExpiring").textContent = String(st.expiring_48h || 0);
+  document.getElementById("tgStatRevenue").textContent = fmtRevenueSummary(st.revenue_30d);
+  document.getElementById("tgStatPendingFree").textContent = String(st.pending_free || 0);
+  document.getElementById("tgStatSentVip").textContent = String(st.sent_vip_today || 0);
+  document.getElementById("tgStatSentFree").textContent = String(st.sent_free_today || 0);
+
+  const subsBody = document.getElementById("tgSubscribersBody");
+  const subs = overview.subscribers || [];
+  if (!subs.length) {
+    subsBody.innerHTML = `<tr><td colspan="5" class="empty-state">Todavía no hay suscriptores VIP cargados.</td></tr>`;
+  } else {
+    subsBody.innerHTML = subs
+      .map((u) => {
+        const who = u.username ? `@${u.username} (${u.telegram_user_id})` : u.telegram_user_id;
+        const stCls = u.status === "active" ? "text-green" : u.status === "expired" ? "text-amber" : "text-red";
+        return `
+          <tr>
+            <td><strong>${esc(who)}</strong>${u.notes ? `<div class="prod-sub">${esc(u.notes)}</div>` : ""}</td>
+            <td><span class="${stCls}">${esc(u.status)}</span></td>
+            <td class="muted">${esc(u.payment_provider)}</td>
+            <td>${esc(fmtShortDate(u.expires_at))}</td>
+            <td class="actions-col">
+              <button type="button" class="btn btn-sm" data-sub-add="${esc(u.telegram_user_id)}">+30 días</button>
+              <button type="button" class="btn btn-sm" data-sub-invite="${esc(u.telegram_user_id)}">Reenviar link</button>
+              ${u.status === "active" ? `<button type="button" class="btn btn-sm btn-danger" data-sub-revoke="${esc(u.telegram_user_id)}">Dar de baja</button>` : ""}
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    subsBody.querySelectorAll("[data-sub-add]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api("/api/telegram/subscribers", {
+            method: "POST",
+            body: JSON.stringify({
+              telegram_user_id: btn.dataset.subAdd,
+              days: 30,
+              payment_provider: "manual",
+              amount_paid: 0,
+              currency: "ARS",
+              notes: "Renovación +30 días desde panel",
+              send_dm: true,
+            }),
+          });
+          loadTelegramPanel();
+          showCornerToast("VIP renovado", `Se sumaron 30 días a ${btn.dataset.subAdd}.`);
+        } catch (err) {
+          showCornerToast("Error al renovar", err.message, "", true);
+          btn.disabled = false;
+        }
+      });
+    });
+
+    subsBody.querySelectorAll("[data-sub-invite]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/telegram/subscribers/${encodeURIComponent(btn.dataset.subInvite)}/resend-invite`, {
+            method: "POST",
+          });
+          if (res.ok) {
+            showCornerToast("Enlace reenviado", res.dm_sent ? "Enviado por DM al suscriptor." : `Enlace: ${res.invite_link}`);
+          } else {
+            showCornerToast("No se pudo generar", res.error || "Revisá permisos del bot", "", true);
+          }
+        } catch (err) {
+          showCornerToast("Error al reenviar", err.message, "", true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    subsBody.querySelectorAll("[data-sub-revoke]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/telegram/subscribers/${encodeURIComponent(btn.dataset.subRevoke)}/revoke`, {
+            method: "POST",
+          });
+          loadTelegramPanel();
+          showCornerToast("Baja aplicada", res.kicked ? "Usuario expulsado del canal VIP." : "Marcado como baja.");
+        } catch (err) {
+          showCornerToast("Error al dar de baja", err.message, "", true);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  const qBody = document.getElementById("tgQueueBody");
+  const queue = overview.queue || [];
+  if (!queue.length) {
+    qBody.innerHTML = `<tr><td colspan="6" class="empty-state">La cola de difusión está vacía. Cuando entren alertas con puntaje suficiente o difundas una manualmente, aparecerán acá.</td></tr>`;
+  } else {
+    qBody.innerHTML = queue
+      .map((q) => {
+        const when = q.status === "sent" ? fmtShortDate(q.sent_at) : fmtShortDate(q.scheduled_at);
+        const stCls = q.status === "sent" ? "text-green" : q.status === "failed" ? "text-red" : q.status === "pending" ? "text-amber" : "muted";
+        return `
+          <tr>
+            <td><strong>${esc(q.channel_kind.toUpperCase())}</strong></td>
+            <td>
+              <div>${esc(q.title || q.product_key)}</div>
+              <div class="prod-sub">${esc(q.store_name || "")}${q.error_message ? `, ${esc(q.error_message)}` : ""}</div>
+            </td>
+            <td class="num">${q.score || "-"}</td>
+            <td class="muted">${esc(when)}</td>
+            <td><span class="${stCls}">${esc(q.status)}</span></td>
+            <td class="actions-col">
+              ${q.status === "pending" ? `<button type="button" class="btn btn-sm" data-q-send="${q.id}">Enviar ahora</button><button type="button" class="btn btn-sm btn-danger" data-q-cancel="${q.id}">Cancelar</button>` : ""}
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    qBody.querySelectorAll("[data-q-send]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/telegram/queue/${btn.dataset.qSend}/send-now`, { method: "POST" });
+          showCornerToast("Envío adelantado", "Se publicará en el próximo ciclo de difusión.");
+          setTimeout(loadTelegramPanel, 1500);
+        } catch (err) {
+          showCornerToast("Error al adelantar", err.message, "", true);
+          btn.disabled = false;
+        }
+      });
+    });
+
+    qBody.querySelectorAll("[data-q-cancel]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/telegram/queue/${btn.dataset.qCancel}/cancel`, { method: "POST" });
+          loadTelegramPanel();
+        } catch (err) {
+          showCornerToast("Error al cancelar", err.message, "", true);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+}
+
+document.getElementById("tgBizForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = {
+    broadcast_brand_name: document.getElementById("tgBizBrand").value.trim(),
+    broadcast_region: document.getElementById("tgBizRegion").value,
+    broadcast_currency: document.getElementById("tgBizCurrency").value,
+    tg_vip_enabled: document.getElementById("tgVipEnabled").checked,
+    tg_vip_channel_id: document.getElementById("tgVipChannelId").value.trim(),
+    tg_vip_min_score: Number(document.getElementById("tgVipMinScore").value || 75),
+    tg_free_enabled: document.getElementById("tgFreeEnabled").checked,
+    tg_free_channel_id: document.getElementById("tgFreeChannelId").value.trim(),
+    tg_free_delay_minutes: Number(document.getElementById("tgFreeDelay").value || 20),
+    tg_free_min_score: Number(document.getElementById("tgFreeMinScore").value || 78),
+    tg_free_max_per_hour: Number(document.getElementById("tgFreeMaxPerHour").value || 6),
+    tg_vip_cta_url: document.getElementById("tgVipCtaUrl").value.trim(),
+    tg_public_bot_enabled: document.getElementById("tgPublicBotEnabled").checked,
+    tg_bot_username: document.getElementById("tgBotUsername").value.trim().replace(/^@/, ""),
+    tg_vip_price_ars: Number(document.getElementById("tgVipPriceArs").value || 9900),
+    tg_vip_price_stars: Number(document.getElementById("tgVipPriceStars").value || 0),
+    tg_vip_duration_days: Number(document.getElementById("tgVipDurationDays").value || 30),
+    mp_payment_link: document.getElementById("tgMpLink").value.trim(),
+    whop_checkout_url: document.getElementById("tgWhopUrl").value.trim(),
+  };
+  const mpTok = document.getElementById("tgMpAccessToken").value.trim();
+  if (mpTok) payload.mp_access_token = mpTok;
+
+  const note = document.getElementById("tgBizSavedNote");
+  try {
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    note.textContent = "Configuración guardada";
+    setTimeout(() => (note.textContent = ""), 3500);
+    await loadTelegramPanel();
+  } catch (err) {
+    note.textContent = "";
+    showCornerToast("Error al guardar Telegram VIP", err.message, "", true);
+  }
+});
+
+document.getElementById("tgGrantForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = {
+    telegram_user_id: document.getElementById("grantUserId").value.trim(),
+    days: Number(document.getElementById("grantDays").value || 30),
+    payment_provider: document.getElementById("grantProvider").value,
+    amount_paid: Number(document.getElementById("grantAmount").value || 0),
+    currency: document.getElementById("grantCurrency").value,
+    notes: document.getElementById("grantNotes").value.trim(),
+    send_dm: document.getElementById("grantSendDm").checked,
+  };
+  try {
+    const res = await api("/api/telegram/subscribers", { method: "POST", body: JSON.stringify(payload) });
+    e.target.reset();
+    document.getElementById("grantDays").value = "30";
+    document.getElementById("grantAmount").value = "9900";
+    document.getElementById("grantSendDm").checked = true;
+    loadTelegramPanel();
+    const extra = res.invite_link
+      ? (res.dm_sent ? "Enlace único enviado por DM." : `Enlace único: ${res.invite_link}`)
+      : "Alta guardada (configurá el canal VIP para generar enlace).";
+    showCornerToast("Suscriptor VIP actualizado", extra);
+  } catch (err) {
+    showCornerToast("Error en alta VIP", err.message, "", true);
+  }
+});
+
+document.getElementById("btnCheckTgSetup").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const out = document.getElementById("tgSetupResult");
+  btn.disabled = true;
+  out.className = "probe-result";
+  out.textContent = "Verificando bot y permisos...";
+  try {
+    const res = await api("/api/telegram/check-setup", { method: "POST" });
+    if (!res.ok) {
+      out.className = "probe-result error";
+      out.textContent = res.error || "No se pudo verificar";
+      return;
+    }
+    const parts = [`Bot @${res.bot?.username || "?"} OK`];
+    for (const kind of ["vip", "free"]) {
+      const ch = res.channels?.[kind];
+      if (!ch?.configured) {
+        parts.push(`${kind.toUpperCase()}: sin configurar`);
+      } else if (!ch.ok) {
+        parts.push(`${kind.toUpperCase()}: error (${ch.error || ch.status || "sin permisos"})`);
+      } else {
+        const perms = [
+          ch.can_post_messages ? "publica" : "NO publica",
+          ch.can_invite_users ? "invita" : "NO invita",
+          ch.can_restrict_members ? "expulsa" : "NO expulsa",
+        ].join(", ");
+        parts.push(`${kind.toUpperCase()} "${ch.title}": OK (${perms})`);
+      }
+    }
+    out.textContent = parts.join(". ");
+  } catch (err) {
+    out.className = "probe-result error";
+    out.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+["btnTestVipChannel", "btnTestFreeChannel"].forEach((id) => {
+  const kind = id.includes("Vip") ? "vip" : "free";
+  document.getElementById(id).addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const out = document.getElementById("tgSetupResult");
+    btn.disabled = true;
+    out.className = "probe-result";
+    out.textContent = `Enviando prueba al canal ${kind.toUpperCase()}...`;
+    try {
+      const res = await api("/api/telegram/test-channel", {
+        method: "POST",
+        body: JSON.stringify({ channel_kind: kind }),
+      });
+      if (res.ok) {
+        out.textContent = `Prueba enviada al canal ${kind.toUpperCase()} (mensaje #${res.message_id || "?"}).`;
+      } else {
+        out.className = "probe-result error";
+        out.textContent = res.error || "Falló el envío de prueba";
+      }
+    } catch (err) {
+      out.className = "probe-result error";
+      out.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+});
 
 // ---------- Settings ----------
 function setSecretFieldState(id, hasKey, preview, fallbackPlaceholder) {

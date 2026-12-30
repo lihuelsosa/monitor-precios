@@ -37,7 +37,9 @@ from .fx import FxService
 from .monitor import PriceMonitorService
 from .notifier import EventBus, Notifier, is_valid_discord_webhook, is_valid_telegram_token
 from .stores_catalog import DEFAULT_SETTINGS, DEFAULT_STORES, get_store_fulfillment_tier
+from .subscriptions import SubscriptionService
 from .telegram_bot import TelegramCommandBot
+from .telegram_broadcast import TelegramBroadcaster, is_valid_telegram_channel_id
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("MONITOR_DATA_DIR") or (ROOT_DIR / "data"))
@@ -77,6 +79,7 @@ SHUTDOWN_TOKEN = os.environ.get("MONITOR_SHUTDOWN_TOKEN", "")
 SECRET_SETTING_KEYS: tuple[str, ...] = (
     "telegram_bot_token",
     "discord_webhook_url",
+    "mp_access_token",
     "ml_client_secret",
     "ml_access_token",
     "ml_refresh_token",
@@ -103,8 +106,13 @@ db = Database(DATA_DIR / "monitor.db")
 event_bus = EventBus()
 notifier = Notifier(event_bus)
 fx_service = FxService()
+broadcaster = TelegramBroadcaster(db, fx_service)
+subscriptions = SubscriptionService(db)
+notifier.broadcaster = broadcaster
 monitor = PriceMonitorService(db, event_bus, notifier, fx_service)
-telegram_bot = TelegramCommandBot(db, monitor, fx_service)
+telegram_bot = TelegramCommandBot(
+    db, monitor, fx_service, broadcaster=broadcaster, subscriptions=subscriptions
+)
 _ml_pkce_state: dict[str, str] = {}
 
 
@@ -137,6 +145,8 @@ async def lifespan(_app: FastAPI):
         fx_service.hydrate_from_dict(cached_fx)
     if not _TEST_MODE:
         notifier.start()
+        broadcaster.start()
+        subscriptions.start()
         monitor.start()
         telegram_bot.start()
     try:
@@ -144,6 +154,8 @@ async def lifespan(_app: FastAPI):
     finally:
         await telegram_bot.stop()
         await monitor.stop()
+        await subscriptions.stop()
+        await broadcaster.stop()
         await notifier.stop()
         db.close()
 
@@ -287,6 +299,26 @@ class SettingsPatch(BaseModel):
     telegram_bot_token: str | None = Field(default=None, max_length=160)
     telegram_chat_id: str | None = Field(default=None, max_length=64)
     telegram_allowed_user_ids: str | None = Field(default=None, max_length=240)
+    broadcast_region: str | None = Field(default=None, pattern="^(AR|MX|CL|BR|GLOBAL)$")
+    broadcast_currency: str | None = Field(default=None, pattern="^(ARS|USD|MXN|CLP|BRL|EUR)$")
+    broadcast_brand_name: str | None = Field(default=None, max_length=80)
+    tg_vip_enabled: bool | None = None
+    tg_vip_channel_id: str | None = Field(default=None, max_length=64)
+    tg_vip_min_score: int | None = Field(default=None, ge=0, le=100)
+    tg_free_enabled: bool | None = None
+    tg_free_channel_id: str | None = Field(default=None, max_length=64)
+    tg_free_delay_minutes: int | None = Field(default=None, ge=1, le=240)
+    tg_free_min_score: int | None = Field(default=None, ge=0, le=100)
+    tg_free_max_per_hour: int | None = Field(default=None, ge=1, le=60)
+    tg_vip_cta_url: str | None = Field(default=None, max_length=300)
+    tg_public_bot_enabled: bool | None = None
+    tg_bot_username: str | None = Field(default=None, max_length=64)
+    tg_vip_price_ars: float | None = Field(default=None, ge=100, le=5_000_000)
+    tg_vip_price_stars: int | None = Field(default=None, ge=0, le=100_000)
+    tg_vip_duration_days: int | None = Field(default=None, ge=1, le=365)
+    mp_payment_link: str | None = Field(default=None, max_length=400)
+    mp_access_token: str | None = Field(default=None, max_length=300)
+    whop_checkout_url: str | None = Field(default=None, max_length=400)
     discord_enabled: bool | None = None
     discord_webhook_url: str | None = Field(default=None, max_length=300)
     ml_client_id: str | None = Field(default=None, max_length=80)
@@ -298,9 +330,29 @@ class SettingsPatch(BaseModel):
     enabled_stores: dict[str, bool] | None = None
     clear_telegram_bot_token: bool = False
     clear_discord_webhook_url: bool = False
+    clear_mp_access_token: bool = False
     clear_ml_client_secret: bool = False
     clear_ml_access_token: bool = False
     clear_ml_refresh_token: bool = False
+
+    @field_validator("tg_vip_channel_id", "tg_free_channel_id")
+    @classmethod
+    def validate_tg_channel_id(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return v
+        if not is_valid_telegram_channel_id(v.strip()):
+            raise ValueError("ID de canal Telegram inválido (usá -100... o @usuario)")
+        return v.strip()
+
+    @field_validator("tg_vip_cta_url", "mp_payment_link", "whop_checkout_url")
+    @classmethod
+    def validate_public_https_links(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return v
+        clean = sanitize_http_url(v.strip(), reject_private=True)
+        if not clean or not clean.startswith("https://"):
+            raise ValueError("La URL debe ser https:// pública válida")
+        return clean
 
     @field_validator("telegram_bot_token")
     @classmethod
@@ -961,6 +1013,124 @@ async def test_notification() -> dict[str, Any]:
     async with httpx.AsyncClient(follow_redirects=False, timeout=12.0) as client:
         res = await notifier.send_test(settings, client, usd_rate=rate)
     return {"results": res}
+
+
+class ChannelTestRequest(BaseModel):
+    channel_kind: str = Field(..., pattern="^(vip|free)$")
+
+
+class BroadcastAlertRequest(BaseModel):
+    channel_kind: str = Field(default="vip", pattern="^(vip|free|both)$")
+
+
+class SubscriberGrantRequest(BaseModel):
+    telegram_user_id: str = Field(..., pattern=r"^\d{5,15}$")
+    days: int = Field(default=30, ge=1, le=365)
+    payment_provider: str = Field(default="manual", pattern="^(mercadopago|telegram_stars|whop|manual)$")
+    payment_ref: str = Field(default="", max_length=120)
+    amount_paid: float = Field(default=0.0, ge=0.0, le=50_000_000)
+    currency: str = Field(default="ARS", pattern="^(ARS|USD|XTR|MXN|CLP|BRL|EUR)$")
+    username: str = Field(default="", max_length=80)
+    full_name: str = Field(default="", max_length=120)
+    notes: str = Field(default="", max_length=240)
+    send_dm: bool = True
+
+
+@app.get("/api/telegram/overview")
+async def telegram_overview() -> dict[str, Any]:
+    def _build() -> dict[str, Any]:
+        return {
+            "stats": db.get_monetization_stats(),
+            "subscribers": db.list_subscribers(limit=150),
+            "queue": db.list_broadcast_queue(limit=80),
+        }
+
+    return await asyncio.to_thread(_build)
+
+
+@app.post("/api/telegram/check-setup")
+async def telegram_check_setup() -> dict[str, Any]:
+    settings = db.get_settings()
+    return await broadcaster.verify_bot_setup(settings)
+
+
+@app.post("/api/telegram/test-channel")
+async def telegram_test_channel(payload: ChannelTestRequest) -> dict[str, Any]:
+    settings = db.get_settings()
+    rate = fx_service.get_rate(settings.get("usd_rate_source", "bolsa"))
+    return await broadcaster.send_channel_test(payload.channel_kind, settings, rate)
+
+
+@app.post("/api/telegram/broadcast/{alert_id}")
+async def telegram_broadcast_alert(alert_id: int, payload: BroadcastAlertRequest | None = None) -> dict[str, Any]:
+    alert = await asyncio.to_thread(db.get_alert, alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+    settings = db.get_settings()
+    rate = fx_service.get_rate(settings.get("usd_rate_source", "bolsa"))
+    kind = payload.channel_kind if payload else "vip"
+    res = broadcaster.enqueue_alert(alert, settings, usd_rate=rate, force=True, target_kind=kind)
+    return {"ok": True, "enqueued": res}
+
+
+@app.post("/api/telegram/queue/{queue_id}/cancel")
+async def telegram_queue_cancel(queue_id: int) -> dict[str, Any]:
+    ok = await asyncio.to_thread(db.cancel_broadcast, queue_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Elemento pendiente no encontrado")
+    return {"ok": True}
+
+
+@app.post("/api/telegram/queue/{queue_id}/send-now")
+async def telegram_queue_send_now(queue_id: int) -> dict[str, Any]:
+    from .db import utcnow_iso
+
+    ok = await asyncio.to_thread(db.reschedule_broadcast_now, queue_id, utcnow_iso())
+    if not ok:
+        raise HTTPException(status_code=404, detail="Elemento pendiente no encontrado")
+    broadcaster.wake()
+    return {"ok": True}
+
+
+@app.post("/api/telegram/subscribers")
+async def telegram_grant_subscriber(payload: SubscriberGrantRequest) -> dict[str, Any]:
+    settings = db.get_settings()
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15.0) as client:
+        return await subscriptions.grant_vip_access(
+            client,
+            settings,
+            telegram_user_id=payload.telegram_user_id,
+            days=payload.days,
+            payment_provider=payload.payment_provider,
+            payment_ref=payload.payment_ref,
+            amount_paid=payload.amount_paid,
+            currency=payload.currency,
+            username=payload.username,
+            full_name=payload.full_name,
+            notes=payload.notes,
+            send_dm=payload.send_dm,
+            notify_owner=False,
+        )
+
+
+@app.post("/api/telegram/subscribers/{telegram_user_id}/resend-invite")
+async def telegram_resend_invite(telegram_user_id: str) -> dict[str, Any]:
+    if not telegram_user_id.isdigit():
+        raise HTTPException(status_code=400, detail="Telegram User ID inválido")
+    settings = db.get_settings()
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15.0) as client:
+        return await subscriptions.resend_invite(client, settings, telegram_user_id)
+
+
+@app.post("/api/telegram/subscribers/{telegram_user_id}/revoke")
+async def telegram_revoke_subscriber(telegram_user_id: str) -> dict[str, Any]:
+    if not telegram_user_id.isdigit():
+        raise HTTPException(status_code=400, detail="Telegram User ID inválido")
+    settings = db.get_settings()
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15.0) as client:
+        return await subscriptions.revoke_vip_access(
+            client, settings, telegram_user_id, status="revoked", reason="Baja desde panel"
+        )
 
 
 @app.get("/api/events")

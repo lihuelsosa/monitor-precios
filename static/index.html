@@ -66,6 +66,7 @@
       <button class="tab" data-tab="changes" role="tab">Cambios <span class="tab-count muted" id="tabChangesCount">0</span></button>
       <button class="tab" data-tab="explorer" role="tab">Explorador</button>
       <button class="tab" data-tab="watchlist" role="tab">Seguimiento</button>
+      <button class="tab" data-tab="telegram" role="tab">Telegram VIP</button>
       <button class="tab" data-tab="settings" role="tab">Tiendas y Config</button>
     </nav>
 
@@ -435,7 +436,254 @@
         </div>
       </section>
 
-      <!-- TAB 6: STORES & SETTINGS -->
+      <!-- TAB 6: TELEGRAM VIP MONETIZATION -->
+      <section class="tab-panel" id="panel-telegram">
+        <div class="metrics-strip" aria-label="Resumen Telegram VIP">
+          <div class="metric-cell">
+            <span class="metric-label">VIP activos</span>
+            <strong class="metric-value metric-accent" id="tgStatActive">0</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Vencen en 48 h</span>
+            <strong class="metric-value" id="tgStatExpiring">0</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Ingresos 30 días</span>
+            <strong class="metric-value" id="tgStatRevenue">$0</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Cola Gratis pendiente</span>
+            <strong class="metric-value" id="tgStatPendingFree">0</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Difundidas hoy VIP</span>
+            <strong class="metric-value" id="tgStatSentVip">0</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Difundidas hoy Gratis</span>
+            <strong class="metric-value" id="tgStatSentFree">0</strong>
+          </div>
+        </div>
+
+        <form id="tgBizForm" class="settings-grid section-gap">
+          <div class="card-block">
+            <h2 class="section-title">Canales y región</h2>
+            <div class="form-row">
+              <label>Nombre comercial del canal</label>
+              <input type="text" id="tgBizBrand" class="input" placeholder="Cazador de Precios AR" maxlength="80">
+            </div>
+            <div class="ml-grid">
+              <div class="form-row">
+                <label>Región</label>
+                <select id="tgBizRegion" class="input">
+                  <option value="AR">Argentina (AR)</option>
+                  <option value="MX">México (MX)</option>
+                  <option value="CL">Chile (CL)</option>
+                  <option value="BR">Brasil (BR)</option>
+                  <option value="GLOBAL">Global</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>Moneda de publicación</label>
+                <select id="tgBizCurrency" class="input">
+                  <option value="ARS">ARS ($)</option>
+                  <option value="USD">USD (US$)</option>
+                  <option value="MXN">MXN (MX$)</option>
+                  <option value="CLP">CLP (CLP$)</option>
+                  <option value="BRL">BRL (R$)</option>
+                  <option value="EUR">EUR (€)</option>
+                </select>
+              </div>
+            </div>
+
+            <hr class="divider">
+
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="tgVipEnabled"> Difundir en Canal Privado VIP (tiempo real)
+            </label>
+            <div class="ml-grid">
+              <div class="form-row">
+                <label>ID Canal VIP (ej. -1001234567890)</label>
+                <input type="text" id="tgVipChannelId" class="input" placeholder="-100...">
+              </div>
+              <div class="form-row">
+                <label>Puntaje mínimo VIP (0 a 100)</label>
+                <input type="number" id="tgVipMinScore" class="input" min="0" max="100" value="75">
+              </div>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-ghost btn-sm" id="btnTestVipChannel">Probar canal VIP</button>
+            </div>
+
+            <hr class="divider">
+
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="tgFreeEnabled"> Difundir en Canal Público Gratis (con delay)
+            </label>
+            <div class="ml-grid">
+              <div class="form-row">
+                <label>ID o @usuario Canal Gratis</label>
+                <input type="text" id="tgFreeChannelId" class="input" placeholder="@tucanal o -100...">
+              </div>
+              <div class="form-row">
+                <label>Delay respecto al VIP (minutos)</label>
+                <input type="number" id="tgFreeDelay" class="input" min="1" max="240" value="20">
+              </div>
+              <div class="form-row">
+                <label>Puntaje mínimo Gratis</label>
+                <input type="number" id="tgFreeMinScore" class="input" min="0" max="100" value="78">
+              </div>
+              <div class="form-row">
+                <label>Tope máximo por hora (Gratis)</label>
+                <input type="number" id="tgFreeMaxPerHour" class="input" min="1" max="60" value="6">
+              </div>
+            </div>
+            <div class="form-row">
+              <label>URL CTA al VIP (opcional, si queda vacía usa tu @bot?start=vip)</label>
+              <input type="url" id="tgVipCtaUrl" class="input" placeholder="https://t.me/tu_bot?start=vip">
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-ghost btn-sm" id="btnTestFreeChannel">Probar canal Gratis</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnCheckTgSetup">Verificar bot y canales</button>
+            </div>
+            <div class="probe-result" id="tgSetupResult"></div>
+          </div>
+
+          <div class="card-block">
+            <h2 class="section-title">Bot de ventas y cobros</h2>
+            <label class="checkbox-label block-check">
+              <input type="checkbox" id="tgPublicBotEnabled"> Habilitar bot público (/start, /vip, /planes, /mi_estado)
+            </label>
+            <div class="form-row">
+              <label>Usuario del bot (sin @)</label>
+              <input type="text" id="tgBotUsername" class="input" placeholder="mi_monitor_vip_bot" maxlength="64">
+            </div>
+            <div class="ml-grid">
+              <div class="form-row">
+                <label>Precio VIP mensual (ARS)</label>
+                <input type="number" id="tgVipPriceArs" class="input" min="100" step="100" value="9900">
+              </div>
+              <div class="form-row">
+                <label>Precio en Telegram Stars (XTR, 0 desactiva)</label>
+                <input type="number" id="tgVipPriceStars" class="input" min="0" step="10" value="450">
+              </div>
+              <div class="form-row">
+                <label>Duración del plan (días)</label>
+                <input type="number" id="tgVipDurationDays" class="input" min="1" max="365" value="30">
+              </div>
+            </div>
+
+            <hr class="divider">
+
+            <div class="form-row">
+              <label>Link de pago Mercado Pago (modo simple con aprobación en 1 toque)</label>
+              <input type="url" id="tgMpLink" class="input" placeholder="https://mpago.la/...">
+            </div>
+            <div class="form-row">
+              <label>Mercado Pago Access Token (opcional, modo 100% automático)</label>
+              <input type="password" id="tgMpAccessToken" class="input" placeholder="APP_USR-...">
+            </div>
+            <div class="form-row">
+              <label>Checkout Whop USD (opcional, cobros internacionales)</label>
+              <input type="url" id="tgWhopUrl" class="input" placeholder="https://whop.com/...">
+            </div>
+            <p class="helper-copy">
+              El token del bot y tu Chat ID de administrador se configuran en Tiendas y Config. Tus reglas personales nunca se publican en los canales VIP o Gratis.
+            </p>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary">Guardar configuración Telegram</button>
+              <span class="inline-note" id="tgBizSavedNote"></span>
+            </div>
+          </div>
+        </form>
+
+        <div class="settings-section section-gap">
+          <div class="section-head">
+            <h2 class="section-title">Suscriptores VIP</h2>
+          </div>
+          <form id="tgGrantForm" class="card-block">
+            <div class="ml-grid">
+              <div class="form-row">
+                <label>Telegram User ID</label>
+                <input type="text" id="grantUserId" class="input" placeholder="123456789" required pattern="\d{5,15}">
+              </div>
+              <div class="form-row">
+                <label>Días</label>
+                <input type="number" id="grantDays" class="input" min="1" max="365" value="30" required>
+              </div>
+              <div class="form-row">
+                <label>Medio de pago</label>
+                <select id="grantProvider" class="input">
+                  <option value="mercadopago">Mercado Pago</option>
+                  <option value="telegram_stars">Telegram Stars</option>
+                  <option value="whop">Whop USD</option>
+                  <option value="manual">Manual / Transferencia</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>Monto</label>
+                <input type="number" id="grantAmount" class="input" min="0" step="1" value="9900">
+              </div>
+              <div class="form-row">
+                <label>Moneda</label>
+                <select id="grantCurrency" class="input">
+                  <option value="ARS">ARS</option>
+                  <option value="USD">USD</option>
+                  <option value="XTR">XTR (Stars)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>Nota (opcional)</label>
+                <input type="text" id="grantNotes" class="input" placeholder="Comprobante o referencia">
+              </div>
+            </div>
+            <div class="btn-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="grantSendDm" checked> Generar enlace único y enviar por DM
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm">Dar alta o sumar días</button>
+            </div>
+          </form>
+
+          <div class="table-wrap section-gap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Usuario</th>
+                  <th>Estado</th>
+                  <th>Medio</th>
+                  <th>Vencimiento</th>
+                  <th class="actions-col">Acción</th>
+                </tr>
+              </thead>
+              <tbody id="tgSubscribersBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="settings-section section-gap">
+          <div class="section-head">
+            <h2 class="section-title">Cola de difusión</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Canal</th>
+                  <th>Producto y tienda</th>
+                  <th class="num">Puntaje</th>
+                  <th>Programada / Enviada</th>
+                  <th>Estado</th>
+                  <th class="actions-col">Acción</th>
+                </tr>
+              </thead>
+              <tbody id="tgQueueBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 7: STORES & SETTINGS -->
       <section class="tab-panel" id="panel-settings">
         <div class="settings-section">
           <div class="section-head">

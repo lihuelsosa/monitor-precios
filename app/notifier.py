@@ -25,12 +25,14 @@ _DISCORD_HOSTS: frozenset[str] = frozenset(
 _DISCORD_PATH_RE = re.compile(r"^/api/webhooks/\d+/[A-Za-z0-9_-]+$")
 _REDACT_TG_RE = re.compile(r"/bot[^/\s\"']+")
 _REDACT_DISCORD_RE = re.compile(r"/webhooks/[^/\s\"']+/[^/\s\"']+")
+_REDACT_MP_RE = re.compile(r"APP_USR-[A-Za-z0-9_-]+")
 
 
 def redact_secrets(text: str) -> str:
     s = str(text or "")
     s = _REDACT_TG_RE.sub("/bot<REDACTED>", s)
     s = _REDACT_DISCORD_RE.sub("/webhooks/<REDACTED>", s)
+    s = _REDACT_MP_RE.sub("APP_USR-<REDACTED>", s)
     return s
 
 
@@ -81,6 +83,20 @@ def _safe_md_url(url: str) -> str:
 
 def format_ars(value: float) -> str:
     return f"${value:,.0f}".replace(",", ".")
+
+
+def format_currency(value: float, currency: str = "ARS") -> str:
+    code = str(currency or "ARS").strip().upper()
+    num = f"{float(value):,.0f}".replace(",", ".")
+    prefixes = {
+        "ARS": "$",
+        "USD": "US$ ",
+        "MXN": "MX$ ",
+        "CLP": "CLP$ ",
+        "BRL": "R$ ",
+        "EUR": "€ ",
+    }
+    return f"{prefixes.get(code, code + ' ')}{num}"
 
 
 def format_usd(value: float, usd_rate: float) -> str:
@@ -192,6 +208,7 @@ class Notifier:
         self._queue: asyncio.Queue[tuple[dict[str, Any], dict[str, Any], float]] | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
+        self.broadcaster: Any = None
 
     def start(self) -> None:
         if self._worker_task is None or self._worker_task.done():
@@ -213,6 +230,11 @@ class Notifier:
     def enqueue_alert(self, alert: dict[str, Any], settings: dict[str, Any], usd_rate: float = 0.0) -> None:
         """Non-blocking alert dispatch: immediately pushes SSE and queues external channels."""
         self.event_bus.publish("alert", alert)
+        if self.broadcaster is not None and int(alert.get("id") or 0) > 0:
+            try:
+                self.broadcaster.enqueue_alert(alert, settings, usd_rate=usd_rate)
+            except Exception as exc:
+                logger.warning("Broadcaster enqueue failed: %s", redact_secrets(str(exc)))
         if self._queue is None:
             return
         try:

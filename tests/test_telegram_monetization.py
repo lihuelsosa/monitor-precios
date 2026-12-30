@@ -1,0 +1,402 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from fastapi.testclient import TestClient
+
+from app.db import Database
+from app.fx import FxService
+from app.models import AlertCandidate
+from app.notifier import format_currency, redact_secrets
+from app.subscriptions import MP_VIP_REF_RE, SubscriptionService
+from app.telegram_bot import TelegramCommandBot, is_public_command
+from app.telegram_broadcast import (
+    TelegramBroadcaster,
+    format_channel_post,
+    is_valid_telegram_channel_id,
+    should_enqueue_for_channel,
+)
+
+
+class _DummyMonitor:
+    def get_runtime_status(self) -> dict:
+        return {"paused": False, "scanning": False, "hunting_profile": "sniper", "opportunities_count": 0, "csi_deals_count": 0}
+
+
+class _FakeResp:
+    def __init__(self, status_code: int, payload: dict) -> None:
+        self.status_code = status_code
+        self._payload = payload
+        self.text = json.dumps(payload)
+        self.headers: dict[str, str] = {}
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class TelegramMonetizationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / "test.db")
+        self.fx = FxService()
+        self.broadcaster = TelegramBroadcaster(self.db, self.fx)
+        self.subs = SubscriptionService(self.db)
+        self.bot = TelegramCommandBot(
+            self.db, _DummyMonitor(), self.fx, broadcaster=self.broadcaster, subscriptions=self.subs
+        )
+        self.base_settings = self.db.update_settings(
+            {
+                "telegram_bot_token": "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ123",
+                "telegram_chat_id": "999000111",
+                "tg_vip_enabled": True,
+                "tg_vip_channel_id": "-1001111111111",
+                "tg_vip_min_score": 75,
+                "tg_free_enabled": True,
+                "tg_free_channel_id": "@cazador_test_free",
+                "tg_free_delay_minutes": 20,
+                "tg_free_min_score": 78,
+                "tg_free_max_per_hour": 2,
+                "tg_public_bot_enabled": True,
+                "tg_bot_username": "cazador_vip_bot",
+                "tg_vip_price_ars": 10000.0,
+                "tg_vip_price_stars": 450,
+                "tg_vip_duration_days": 30,
+                "mp_access_token": "APP_USR-1234567890-SECRETTOKEN",
+                "broadcast_currency": "ARS",
+            }
+        )
+
+    def tearDown(self) -> None:
+        self.db.close()
+        try:
+            self._tmp.cleanup()
+        except PermissionError:
+            pass
+
+    def _insert_alert(self, *, alert_type: str = "price_error", score: int = 90) -> dict:
+        cand = AlertCandidate(
+            product_key=f"fravega:sku-{score}-{alert_type}",
+            store_id="fravega",
+            store_name="Frávega",
+            title='Smart TV 55" 4K QLED',
+            url="https://www.fravega.com/p/tv-55/",
+            cart_url="https://www.fravega.com/checkout/cart/add?sku=123",
+            image_url="https://cdn.example.com/tv.jpg",
+            seller_name="Frávega",
+            is_official_seller=True,
+            alert_type=alert_type,
+            severity="critical",
+            price=250000.0,
+            reference_price=900000.0,
+            drop_pct=72.2,
+            reason="Cayó 72% frente a su historial",
+            score=score,
+            max_csi=12,
+            csi_value=20833.0,
+            fulfillment_tier="alta",
+            liquidity="alta",
+            margin_ars=650000.0,
+        )
+        created = self.db.create_alert_if_not_suppressed(cand, cooldown_hours=0)
+        assert created is not None
+        return created
+
+    def test_currency_format_and_secret_redaction(self) -> None:
+        self.assertEqual(format_currency(199999, "ARS"), "$199.999")
+        self.assertEqual(format_currency(120, "USD"), "US$ 120")
+        self.assertEqual(format_currency(2500, "MXN"), "MX$ 2.500")
+        self.assertEqual(format_currency(150000, "CLP"), "CLP$ 150.000")
+        self.assertEqual(format_currency(1200, "BRL"), "R$ 1.200")
+        red = redact_secrets("Bearer APP_USR-998877-ABCDEF_12345 /bot123:XYZ")
+        self.assertNotIn("998877", red)
+        self.assertNotIn("XYZ", red)
+
+    def test_channel_id_validation(self) -> None:
+        self.assertTrue(is_valid_telegram_channel_id("-1001234567890"))
+        self.assertTrue(is_valid_telegram_channel_id("@mi_canal_gratis"))
+        self.assertFalse(is_valid_telegram_channel_id("abc"))
+        self.assertFalse(is_valid_telegram_channel_id("https://t.me/mi_canal"))
+
+    def test_format_vip_vs_free_clean_and_no_slop(self) -> None:
+        alert = self._insert_alert()
+        vip_text, vip_markup = format_channel_post(alert, 1600.0, self.base_settings, channel_kind="vip")
+        free_text, free_markup = format_channel_post(
+            alert, 1600.0, self.base_settings, channel_kind="free", delay_minutes=20
+        )
+        for txt in (vip_text, free_text):
+            self.assertNotIn("·", txt)
+            self.assertNotIn("|", txt)
+            self.assertNotIn("———", txt)
+
+        self.assertIn("Directo al carrito", json.dumps(vip_markup))
+        self.assertNotIn("Directo al carrito", json.dumps(free_markup))
+        self.assertIn("Publicado en VIP hace 20 min", free_text)
+        self.assertIn("https://t.me/cazador_vip_bot?start=vip", json.dumps(free_markup))
+
+    def test_watchlist_hit_and_test_alert_never_auto_broadcast(self) -> None:
+        wl_alert = self._insert_alert(alert_type="watchlist_hit", score=99)
+        self.assertFalse(should_enqueue_for_channel(wl_alert, self.base_settings, "vip"))
+        self.assertFalse(should_enqueue_for_channel(wl_alert, self.base_settings, "free"))
+        self.assertTrue(should_enqueue_for_channel(wl_alert, self.base_settings, "vip", force=True))
+        fake_test = {"id": 0, "alert_type": "price_error", "score": 99}
+        self.assertFalse(should_enqueue_for_channel(fake_test, self.base_settings, "vip"))
+
+    def test_queue_dedup_delay_and_photo_fallback(self) -> None:
+        alert = self._insert_alert(score=92)
+        first = self.broadcaster.enqueue_alert(alert, self.base_settings, usd_rate=1600.0)
+        second = self.broadcaster.enqueue_alert(alert, self.base_settings, usd_rate=1600.0)
+        self.assertEqual(first, {"vip": True, "free": True})
+        self.assertEqual(second, {"vip": False, "free": False})
+
+        calls: list[str] = []
+
+        async def _fake_post(url: str, json: dict | None = None, **_kwargs):
+            calls.append(url)
+            if url.endswith("/sendPhoto"):
+                return _FakeResp(400, {"ok": False, "description": "failed to get HTTP URL content"})
+            return _FakeResp(200, {"ok": True, "result": {"message_id": 777}})
+
+        fake_client = AsyncMock()
+        fake_client.post.side_effect = _fake_post
+
+        sent = asyncio.run(self.broadcaster.process_due_once(fake_client))
+        # Only VIP is due immediately; Free is scheduled +20 min
+        self.assertEqual(sent, 1)
+        self.assertTrue(any(c.endswith("/sendPhoto") for c in calls))
+        self.assertTrue(any(c.endswith("/sendMessage") for c in calls))
+
+        q_rows = self.db.list_broadcast_queue(limit=10)
+        statuses = {r["channel_kind"]: r["status"] for r in q_rows}
+        self.assertEqual(statuses["vip"], "sent")
+        self.assertEqual(statuses["free"], "pending")
+
+    def test_free_queue_hourly_cap_and_staleness_skip(self) -> None:
+        a1 = self._insert_alert(score=85)
+        a2 = self._insert_alert(alert_type="historical_drop", score=86)
+        a3 = self._insert_alert(alert_type="market_outlier", score=87)
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="seconds")
+
+        q1 = self.db.enqueue_broadcast(a1["id"], "free", a1["product_key"], {"alert": a1}, now_iso)
+        q2 = self.db.enqueue_broadcast(a2["id"], "free", a2["product_key"], {"alert": a2}, now_iso)
+        q3 = self.db.enqueue_broadcast(a3["id"], "free", a3["product_key"], {"alert": a3}, now_iso)
+        assert q1 and q2 and q3
+
+        # Mark q1 and q2 as already sent in the last hour -> cap of 2 reached
+        self.db.mark_broadcast_status(q1["id"], "sent", message_id=1)
+        self.db.mark_broadcast_status(q2["id"], "sent", message_id=2)
+
+        fake_client = AsyncMock()
+        sent = asyncio.run(self.broadcaster.process_due_once(fake_client))
+        self.assertEqual(sent, 0)
+        rows = {r["id"]: r for r in self.db.list_broadcast_queue(limit=10)}
+        self.assertEqual(rows[q3["id"]]["status"], "skipped")
+
+        # Test staleness > 3h
+        a4 = self._insert_alert(alert_type="csi_deal", score=95)
+        q4 = self.db.enqueue_broadcast(a4["id"], "free", a4["product_key"], {"alert": a4}, now_iso)
+        assert q4
+        old_iso = (now_dt - timedelta(hours=4)).isoformat(timespec="seconds")
+        with self.db._conn:
+            self.db._conn.execute("UPDATE broadcast_queue SET created_at = ? WHERE id = ?", (old_iso, q4["id"]))
+        self.db.update_settings({"tg_free_max_per_hour": 10})
+        sent2 = asyncio.run(self.broadcaster.process_due_once(fake_client))
+        self.assertEqual(sent2, 0)
+        rows2 = {r["id"]: r for r in self.db.list_broadcast_queue(limit=10)}
+        self.assertEqual(rows2[q4["id"]]["status"], "skipped")
+
+    def test_subscriber_idempotency_stacking_and_expiry_sweep(self) -> None:
+        sub1, credited1 = self.db.upsert_subscriber_grant(
+            "555666777",
+            days=30,
+            payment_provider="mercadopago",
+            payment_ref="mp-pay-001",
+            amount_paid=10000.0,
+            currency="ARS",
+            username="comprador",
+        )
+        sub2, credited2 = self.db.upsert_subscriber_grant(
+            "555666777",
+            days=30,
+            payment_provider="mercadopago",
+            payment_ref="mp-pay-001",
+            amount_paid=10000.0,
+            currency="ARS",
+        )
+        self.assertTrue(credited1)
+        self.assertFalse(credited2)
+        self.assertEqual(sub1["expires_at"], sub2["expires_at"])
+
+        # Renew with a new payment ref -> stacks +30 days
+        sub3, credited3 = self.db.upsert_subscriber_grant(
+            "555666777",
+            days=30,
+            payment_provider="telegram_stars",
+            payment_ref="stars-002",
+            amount_paid=450.0,
+            currency="XTR",
+        )
+        self.assertTrue(credited3)
+        dt1 = datetime.fromisoformat(sub1["expires_at"])
+        dt3 = datetime.fromisoformat(sub3["expires_at"])
+        self.assertGreaterEqual((dt3 - dt1).days, 29)
+
+        # Expiry sweep warns within 48h and kicks already expired
+        soon_iso = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat(timespec="seconds")
+        past_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="seconds")
+        self.db.upsert_subscriber_grant("111222333", days=1, payment_provider="manual")
+        with self.db._conn:
+            self.db._conn.execute("UPDATE subscribers SET expires_at = ? WHERE telegram_user_id = ?", (soon_iso, "555666777"))
+            self.db._conn.execute("UPDATE subscribers SET expires_at = ? WHERE telegram_user_id = ?", (past_iso, "111222333"))
+
+        called_urls: list[str] = []
+
+        async def _fake_post(url: str, json: dict | None = None, **_kwargs):
+            called_urls.append(url)
+            return _FakeResp(200, {"ok": True, "result": True})
+
+        fake_client = AsyncMock()
+        fake_client.post.side_effect = _fake_post
+        res = asyncio.run(self.subs.run_expiry_sweep(fake_client, self.base_settings))
+        self.assertEqual(res["warned"], 1)
+        self.assertEqual(res["expired"], 1)
+        self.assertTrue(any(u.endswith("/banChatMember") for u in called_urls))
+        self.assertTrue(any(u.endswith("/unbanChatMember") for u in called_urls))
+        self.assertEqual(self.db.get_subscriber("111222333")["status"], "expired")
+
+    def test_mp_polling_filters_unrelated_payments_and_dedups(self) -> None:
+        self.assertIsNotNone(MP_VIP_REF_RE.match("mpvip:555666777:1767000000"))
+        self.assertIsNone(MP_VIP_REF_RE.match("lihuelcases:order-123"))
+
+        payload = {
+            "results": [
+                {
+                    "id": 1001,
+                    "status": "approved",
+                    "currency_id": "ARS",
+                    "transaction_amount": 50000.0,
+                    "external_reference": "lihuelcases:order-99",
+                },
+                {
+                    "id": 1002,
+                    "status": "approved",
+                    "currency_id": "ARS",
+                    "transaction_amount": 5000.0,  # below 90% of 10000
+                    "external_reference": "mpvip:444555666:1767000000",
+                },
+                {
+                    "id": 1003,
+                    "status": "approved",
+                    "currency_id": "ARS",
+                    "transaction_amount": 10000.0,
+                    "external_reference": "mpvip:777888999:1767000000",
+                    "metadata": {"username": "vipbuyer"},
+                },
+            ]
+        }
+
+        async def _fake_get(url: str, **_kwargs):
+            return _FakeResp(200, payload)
+
+        async def _fake_post(url: str, **_kwargs):
+            if url.endswith("/createChatInviteLink"):
+                return _FakeResp(200, {"ok": True, "result": {"invite_link": "https://t.me/+abc123"}})
+            return _FakeResp(200, {"ok": True, "result": {"message_id": 1}})
+
+        fake_client = AsyncMock()
+        fake_client.get.side_effect = _fake_get
+        fake_client.post.side_effect = _fake_post
+
+        granted1 = asyncio.run(self.subs.poll_mp_approved_payments(fake_client, self.base_settings))
+        granted2 = asyncio.run(self.subs.poll_mp_approved_payments(fake_client, self.base_settings))
+        self.assertEqual(granted1, 1)
+        self.assertEqual(granted2, 0)
+        self.assertIsNone(self.db.get_subscriber("444555666"))
+        sub = self.db.get_subscriber("777888999")
+        self.assertIsNotNone(sub)
+        self.assertEqual(sub["invite_link"], "https://t.me/+abc123")
+
+    def test_public_vs_admin_authorization_boundaries(self) -> None:
+        self.assertTrue(is_public_command("/start"))
+        self.assertTrue(is_public_command("/start vip"))
+        self.assertTrue(is_public_command("/vip"))
+        self.assertTrue(is_public_command("/planes"))
+        self.assertTrue(is_public_command("/mi_estado"))
+        self.assertFalse(is_public_command("/estado"))
+        self.assertFalse(is_public_command("/seguir ps5"))
+        self.assertFalse(is_public_command("/pausar"))
+        self.assertFalse(is_public_command("/vip_alta 123456 30"))
+
+        # Random user trying owner:approve callback must be rejected
+        answers: list[dict] = []
+
+        async def _fake_post(url: str, json: dict | None = None, **_kwargs):
+            if url.endswith("/answerCallbackQuery"):
+                answers.append(json or {})
+            return _FakeResp(200, {"ok": True})
+
+        fake_client = AsyncMock()
+        fake_client.post.side_effect = _fake_post
+        asyncio.run(
+            self.bot._handle_callback_query(
+                fake_client,
+                self.base_settings["telegram_bot_token"],
+                self.base_settings["telegram_chat_id"],
+                set(),
+                {
+                    "id": "cb1",
+                    "data": "owner:approve:123456:30",
+                    "from": {"id": 123456},
+                    "message": {"chat": {"id": 123456, "type": "private"}},
+                },
+                self.base_settings,
+            )
+        )
+        self.assertTrue(answers and answers[0].get("show_alert") is True)
+        self.assertIsNone(self.db.get_subscriber("123456"))
+
+    def test_api_masks_mp_token_and_enforces_csrf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_api:
+            os.environ["MONITOR_TEST_MODE"] = "1"
+            os.environ["MONITOR_DATA_DIR"] = tmp_api
+            import app.main as main_mod
+
+            orig_db = main_mod.db
+            orig_subs_db = main_mod.subscriptions.db
+            orig_bc_db = main_mod.broadcaster.db
+            main_mod.db = self.db
+            main_mod.subscriptions.db = self.db
+            main_mod.broadcaster.db = self.db
+            try:
+                client = TestClient(main_mod.app)
+                r_set = client.get("/api/settings")
+                self.assertEqual(r_set.status_code, 200)
+                s = r_set.json()["settings"]
+                self.assertEqual(s["mp_access_token"], "")
+                self.assertTrue(s["has_mp_access_token"])
+                self.assertNotIn("SECRETTOKEN", str(s))
+
+                r_no_csrf = client.post(
+                    "/api/telegram/subscribers",
+                    json={"telegram_user_id": "123456789", "days": 30},
+                )
+                self.assertEqual(r_no_csrf.status_code, 403)
+
+                r_ov = client.get("/api/telegram/overview")
+                self.assertEqual(r_ov.status_code, 200)
+                self.assertIn("stats", r_ov.json())
+            finally:
+                main_mod.db = orig_db
+                main_mod.subscriptions.db = orig_subs_db
+                main_mod.broadcaster.db = orig_bc_db
+
+
+if __name__ == "__main__":
+    unittest.main()

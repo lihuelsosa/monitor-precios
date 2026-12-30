@@ -5,33 +5,69 @@ import html
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from .adapters.base import is_safe_public_url, sanitize_http_url
 from .analytics import HUNTING_PROFILES
-from .notifier import format_ars, format_usd, is_valid_telegram_token, redact_secrets, truncate_lines_safe
+from .notifier import format_ars, format_currency, format_usd, is_valid_telegram_token, redact_secrets, truncate_lines_safe
 
 if TYPE_CHECKING:
     from .db import Database
     from .fx import FxService
     from .monitor import PriceMonitorService
+    from .subscriptions import SubscriptionService
+    from .telegram_broadcast import TelegramBroadcaster
 
 logger = logging.getLogger("monitor-precios.telegram")
+
+_PUBLIC_COMMANDS: frozenset[str] = frozenset({"/start", "/vip", "/planes", "/mi_estado"})
+_STARS_PAYLOAD_RE = re.compile(r"^vip_stars:(\d{5,15}):(\d+)$")
 
 
 def _parse_allowed_user_ids(raw: str) -> set[str]:
     return {tok.strip() for tok in str(raw or "").split(",") if tok.strip().isdigit()}
 
 
-class TelegramCommandBot:
-    """Two-way Telegram controller locked to owner private chat or allowlisted sender user IDs."""
+def _fmt_exp_ar(iso_str: str | None) -> str:
+    if not iso_str:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone(timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M")
+    except ValueError:
+        return str(iso_str)[:16]
 
-    def __init__(self, db: Database, monitor: PriceMonitorService, fx: FxService) -> None:
+
+def is_public_command(raw_text: str) -> bool:
+    txt = (raw_text or "").strip()
+    if not txt.startswith("/"):
+        return False
+    cmd = txt.split(maxsplit=1)[0].split("@")[0].lower()
+    return cmd in _PUBLIC_COMMANDS
+
+
+class TelegramCommandBot:
+    """Two-way Telegram controller locked to owner chat + optional public VIP sales funnel."""
+
+    def __init__(
+        self,
+        db: Database,
+        monitor: PriceMonitorService,
+        fx: FxService,
+        *,
+        broadcaster: TelegramBroadcaster | None = None,
+        subscriptions: SubscriptionService | None = None,
+    ) -> None:
         self.db = db
         self.monitor = monitor
         self.fx = fx
+        self.broadcaster = broadcaster
+        self.subscriptions = subscriptions
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._offset: int = 0
@@ -60,32 +96,37 @@ class TelegramCommandBot:
             return False
         if chat_type == "private":
             return True
-        # Group / supergroup chats require an explicit sender user ID allowlist
         if allowed_user_ids and sender_id in allowed_user_ids:
             return True
         return False
 
-    async def _send(self, client: httpx.AsyncClient, token: str, chat_id: str, text: str) -> None:
+    async def _send(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        chat_id: str,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
         safe_text = truncate_lines_safe(text, 3950)
         endpoint = f"https://api.telegram.org/bot{token}/sendMessage"
+        body: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": safe_text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            body["reply_markup"] = reply_markup
         try:
-            resp = await client.post(
-                endpoint,
-                json={
-                    "chat_id": chat_id,
-                    "text": safe_text,
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                },
-                timeout=12.0,
-            )
+            resp = await client.post(endpoint, json=body, timeout=12.0)
             if resp.status_code == 400:
                 plain = re.sub(r"<[^>]+>", "", safe_text)[:3950]
-                resp2 = await client.post(
-                    endpoint,
-                    json={"chat_id": chat_id, "text": plain, "disable_web_page_preview": True},
-                    timeout=12.0,
-                )
+                fb: dict[str, Any] = {"chat_id": chat_id, "text": plain, "disable_web_page_preview": True}
+                if reply_markup:
+                    fb["reply_markup"] = reply_markup
+                resp2 = await client.post(endpoint, json=fb, timeout=12.0)
                 if resp2.status_code != 200:
                     logger.warning("Telegram reply fallback failed HTTP %s", resp2.status_code)
             elif resp.status_code != 200:
@@ -93,8 +134,109 @@ class TelegramCommandBot:
         except Exception as exc:
             logger.warning("Telegram reply failed: %s", redact_secrets(type(exc).__name__))
 
+    async def _answer_callback(
+        self, client: httpx.AsyncClient, token: str, callback_id: str, text: str = "", *, show_alert: bool = False
+    ) -> None:
+        if not callback_id:
+            return
+        try:
+            await client.post(
+                f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+                json={"callback_query_id": callback_id, "text": text[:190], "show_alert": show_alert},
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+
+    async def _send_stars_invoice(
+        self, client: httpx.AsyncClient, token: str, user_id: str, settings: dict[str, Any]
+    ) -> bool:
+        stars = int(settings.get("tg_vip_price_stars") or 0)
+        days = max(1, int(settings.get("tg_vip_duration_days") or 30))
+        brand = str(settings.get("broadcast_brand_name") or "Alertas VIP").strip()
+        if stars <= 0:
+            return False
+        payload = {
+            "chat_id": user_id,
+            "title": f"{brand} ({days} días)"[:32],
+            "description": f"Acceso por {days} días al canal privado con alertas en tiempo real y link directo al carrito."[:255],
+            "payload": f"vip_stars:{user_id}:{days}",
+            "provider_token": "",
+            "currency": "XTR",
+            "prices": [{"label": f"VIP {days} días", "amount": stars}],
+        }
+        try:
+            resp = await client.post(
+                f"https://api.telegram.org/bot{token}/sendInvoice",
+                json=payload,
+                timeout=12.0,
+            )
+            if resp.status_code != 200:
+                logger.warning("sendInvoice HTTP %s: %s", resp.status_code, redact_secrets(resp.text[:160]))
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("sendInvoice failed: %s", redact_secrets(type(exc).__name__))
+            return False
+
+    def build_plans_message(self, settings: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        brand = str(settings.get("broadcast_brand_name") or "Cazador de Precios AR").strip()
+        days = max(1, int(settings.get("tg_vip_duration_days") or 30))
+        price_ars = float(settings.get("tg_vip_price_ars") or 9900)
+        currency = str(settings.get("broadcast_currency") or "ARS").upper()
+        stars = int(settings.get("tg_vip_price_stars") or 0)
+        delay_min = max(1, int(settings.get("tg_free_delay_minutes") or 20))
+        mp_ready = bool(str(settings.get("mp_access_token") or "").strip()) or bool(
+            sanitize_http_url(str(settings.get("mp_payment_link") or ""), reject_private=True)
+        )
+        whop_url = sanitize_http_url(str(settings.get("whop_checkout_url") or ""), reject_private=True)
+
+        price_line = f"Plan {days} días: <b>{html.escape(format_currency(price_ars, currency))}</b>"
+        if stars > 0:
+            price_line += f" o <b>{stars} Stars</b>"
+
+        text = (
+            f"<b>{html.escape(brand)} VIP</b>\n\n"
+            f"Alertas en tiempo real (sin los {delay_min} min de espera del canal gratis) sobre errores de precio, "
+            "caídas reales y cuotas sin interés en 46 tiendas de Argentina, con stock verificado y link directo al carrito.\n\n"
+            f"{price_line}\n\n"
+            "Elegí tu medio de pago:"
+        )
+        rows: list[list[dict[str, str]]] = []
+        if mp_ready:
+            rows.append(
+                [{"text": f"Pagar en {currency} (Mercado Pago)", "callback_data": "sub:buy_mp"}]
+            )
+        if stars > 0:
+            rows.append(
+                [{"text": f"Pagar con Telegram Stars ({stars} Stars)", "callback_data": "sub:buy_stars"}]
+            )
+        if whop_url and whop_url.startswith("https://"):
+            rows.append([{"text": "Pagar en USD (Whop)", "url": whop_url}])
+        rows.append([{"text": "Mi estado VIP", "callback_data": "sub:status"}])
+        return text, {"inline_keyboard": rows}
+
+    def build_subscriber_status_message(self, user_id: str, settings: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        sub = self.db.get_subscriber(user_id)
+        if sub and sub.get("status") == "active":
+            exp_txt = _fmt_exp_ar(sub.get("expires_at"))
+            text = (
+                "<b>Tu acceso VIP está activo</b>\n\n"
+                f"Vencimiento: <b>{html.escape(exp_txt)}</b> (hora Argentina)\n"
+                f"Medio registrado: {html.escape(str(sub.get('payment_provider') or 'manual'))}"
+            )
+            markup = {"inline_keyboard": [[{"text": "Renovar o sumar días", "callback_data": "sub:plans"}]]}
+            return text, markup
+        status_desc = "vencido" if (sub and sub.get("status") == "expired") else "inactivo"
+        text = (
+            f"<b>Estado VIP: {status_desc}</b>\n\n"
+            "Todavía no tenés un plan activo. Tocá el botón de abajo para ver los medios de pago."
+        )
+        markup = {"inline_keyboard": [[{"text": "Ver planes VIP", "callback_data": "sub:plans"}]]}
+        return text, markup
+
     def handle_command_text(self, raw_text: str) -> str:
-        """Command router (run off event loop via asyncio.to_thread)."""
+        """Admin command router (run off event loop via asyncio.to_thread)."""
         txt = (raw_text or "").strip()
         if not txt.startswith("/"):
             return ""
@@ -115,8 +257,50 @@ class TelegramCommandBot:
                 "/perfil <i>sniper|arbitrage|deals</i> — Cambia perfil de caza\n"
                 "/reglas — Lista tus reglas activas\n"
                 "/escanear — Dispara un escaneo inmediato\n"
-                "/pausar o /reanudar — Controla el monitoreo"
+                "/pausar o /reanudar — Controla el monitoreo\n"
+                "/vip_stats — Métricas de suscriptores, ingresos y cola\n"
+                "/vip_lista — Suscriptores VIP activos y recientes\n"
+                "/vip_alta <i>user_id</i> [dias] [nota] — Otorga VIP y envía link único\n"
+                "/vip_baja <i>user_id</i> — Expulsa del VIP y marca baja\n"
+                "/difundir <i>alert_id</i> — Encola una alerta en VIP/Gratis"
             )
+
+        if cmd == "/vip_stats":
+            ms = self.db.get_monetization_stats()
+            rev = ms["revenue_30d"]
+            return (
+                "<b>Resumen VIP (30 días)</b>\n"
+                f"VIP activos: {ms['active_subscribers']} (vencen en 48 h: {ms['expiring_48h']})\n"
+                f"Ingresos ARS: {format_ars(rev.get('ARS', 0.0))}\n"
+                f"Ingresos USD: {format_currency(rev.get('USD', 0.0), 'USD')}\n"
+                f"Ingresos Stars: {int(rev.get('XTR', 0))} XTR\n"
+                f"Enviados hoy: VIP {ms['sent_vip_today']}, Gratis {ms['sent_free_today']}\n"
+                f"Pendientes en cola: VIP {ms['pending_vip']}, Gratis {ms['pending_free']}"
+            )
+
+        if cmd == "/vip_lista":
+            subs = self.db.list_subscribers(limit=15)
+            if not subs:
+                return "No hay suscriptores registrados todavía."
+            lines = ["<b>Suscriptores VIP</b>"]
+            for s in subs:
+                who = f"@{s['username']}" if s.get("username") else s["telegram_user_id"]
+                lines.append(
+                    f"[{html.escape(s['status'])}] {html.escape(who)} (ID <code>{html.escape(s['telegram_user_id'])}</code>), "
+                    f"vence {_fmt_exp_ar(s.get('expires_at'))}"
+                )
+            return "\n".join(lines)
+
+        if cmd == "/difundir":
+            if not arg.isdigit():
+                return "Usá: <code>/difundir 123</code> (ID de la alerta)"
+            alert = self.db.get_alert(int(arg))
+            if not alert:
+                return f"No encontré la alerta #{html.escape(arg)}."
+            if self.broadcaster is None:
+                return "Difusor de canales no inicializado."
+            res = self.broadcaster.enqueue_alert(alert, settings, usd_rate=rate, force=True, target_kind="both")
+            return f"Alerta #{alert['id']} encolada: VIP={res['vip']}, Gratis={res['free']}."
 
         if cmd == "/estado":
             st = self.db.get_dashboard_stats()
@@ -158,12 +342,12 @@ class TelegramCommandBot:
             lines = [f"<b>Más baratos para: {html.escape(arg)}</b>"]
             for p in items:
                 u = format_usd(float(p["current_price"]), rate)
-                csi = f" | {p['max_csi']} CSI" if (p.get("max_csi") or 0) >= 2 else ""
+                csi = f", {p['max_csi']} CSI" if (p.get("max_csi") or 0) >= 2 else ""
                 purl = sanitize_http_url(str(p.get("url") or ""))
                 title_h = html.escape(p["title"][:60])
                 link_h = f'<a href="{html.escape(purl, quote=True)}">{title_h}</a>' if purl else title_h
                 lines.append(
-                    f"• <b>{format_ars(float(p['current_price']))}</b>"
+                    f"<b>{format_ars(float(p['current_price']))}</b>"
                     + (f" ({u})" if u else "")
                     + f"{csi} — {html.escape(p['store_name'])}\n  {link_h}"
                 )
@@ -175,12 +359,12 @@ class TelegramCommandBot:
                 return "Todavía se están calculando las oportunidades de mercado."
             lines = ["<b>Top Oportunidades (debajo del consenso)</b>"]
             for d in opps:
-                csi = f" | {d['max_csi']} CSI" if (d.get("max_csi") or 0) >= 2 else ""
+                csi = f", {d['max_csi']} CSI" if (d.get("max_csi") or 0) >= 2 else ""
                 durl = sanitize_http_url(str(d.get("url") or ""))
                 title_h = html.escape(d["title"][:58])
                 link_h = f'<a href="{html.escape(durl, quote=True)}">{title_h}</a>' if durl else title_h
                 lines.append(
-                    f"• <b>-{d['savings_pct']:.0f}%</b> ({format_ars(d['current_price'])} vs {format_ars(d['market_median'])}){csi}\n"
+                    f"<b>-{d['savings_pct']:.0f}%</b> ({format_ars(d['current_price'])} vs {format_ars(d['market_median'])}){csi}\n"
                     f"  {html.escape(d['store_name'])} — {link_h}"
                 )
             return "\n".join(lines)
@@ -248,7 +432,7 @@ class TelegramCommandBot:
                     mp = f"máx {format_ars(float(r['max_price']))}"
                 else:
                     mp = f"baja {r['min_drop_pct']}%"
-                lines.append(f"• [{st}] #{r['id']} <b>{html.escape(r['name'])}</b> ({mp})")
+                lines.append(f"[{st}] #{r['id']} <b>{html.escape(r['name'])}</b> ({mp})")
             return "\n".join(lines)
 
         if cmd == "/escanear":
@@ -265,27 +449,331 @@ class TelegramCommandBot:
 
         return "Comando no reconocido. Enviá /ayuda para ver las opciones."
 
+    async def _handle_owner_vip_async_command(
+        self, client: httpx.AsyncClient, token: str, owner_chat: str, raw_text: str, settings: dict[str, Any]
+    ) -> bool:
+        parts = raw_text.strip().split()
+        if not parts:
+            return False
+        cmd = parts[0].split("@")[0].lower()
+        if cmd == "/vip_alta":
+            if len(parts) < 2 or not parts[1].isdigit():
+                await self._send(client, token, owner_chat, "Usá: <code>/vip_alta 123456789 30 nota opcional</code>")
+                return True
+            if self.subscriptions is None:
+                await self._send(client, token, owner_chat, "Servicio de suscripciones no inicializado.")
+                return True
+            uid = parts[1]
+            days = int(parts[2]) if (len(parts) >= 3 and parts[2].isdigit()) else int(settings.get("tg_vip_duration_days") or 30)
+            note_idx = 3 if (len(parts) >= 3 and parts[2].isdigit()) else 2
+            notes = " ".join(parts[note_idx:]).strip()
+            res = await self.subscriptions.grant_vip_access(
+                client,
+                settings,
+                telegram_user_id=uid,
+                days=days,
+                payment_provider="manual",
+                notes=notes or "Alta por Telegram",
+                send_dm=True,
+                notify_owner=False,
+            )
+            sub = res.get("subscriber") or {}
+            inv = res.get("invite_link") or "sin enlace (revisá canal VIP)"
+            await self._send(
+                client,
+                token,
+                owner_chat,
+                f"VIP activo para <code>{html.escape(uid)}</code> hasta {_fmt_exp_ar(sub.get('expires_at'))}\n"
+                f"DM enviado: {'sí' if res.get('dm_sent') else 'no'}\n"
+                f"Enlace: {html.escape(inv)}",
+            )
+            return True
+
+        if cmd == "/vip_baja":
+            if len(parts) < 2 or not parts[1].isdigit():
+                await self._send(client, token, owner_chat, "Usá: <code>/vip_baja 123456789</code>")
+                return True
+            if self.subscriptions is None:
+                await self._send(client, token, owner_chat, "Servicio de suscripciones no inicializado.")
+                return True
+            uid = parts[1]
+            res = await self.subscriptions.revoke_vip_access(
+                client, settings, uid, status="revoked", reason="Baja por Telegram", notify_user=False
+            )
+            await self._send(
+                client,
+                token,
+                owner_chat,
+                f"Baja aplicada para <code>{html.escape(uid)}</code>. Expulsado del canal: {'sí' if res.get('kicked') else 'no'}.",
+            )
+            return True
+
+        return False
+
+    async def _handle_public_command(
+        self, client: httpx.AsyncClient, token: str, chat_id: str, text: str, settings: dict[str, Any]
+    ) -> None:
+        cmd = text.strip().split(maxsplit=1)[0].split("@")[0].lower()
+        if cmd == "/mi_estado":
+            msg, markup = await asyncio.to_thread(self.build_subscriber_status_message, chat_id, settings)
+            await self._send(client, token, chat_id, msg, reply_markup=markup)
+            return
+        msg, markup = self.build_plans_message(settings)
+        await self._send(client, token, chat_id, msg, reply_markup=markup)
+
+    async def _handle_callback_query(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        owner_chat: str,
+        allowed_users: set[str],
+        cb: dict[str, Any],
+        settings: dict[str, Any],
+    ) -> None:
+        cb_id = str(cb.get("id") or "")
+        data = str(cb.get("data") or "").strip()
+        msg = cb.get("message") or {}
+        sender = cb.get("from") or {}
+        sender_id = str(sender.get("id") or "").strip()
+        chat = msg.get("chat") or {}
+        chat_id = str(chat.get("id") or "").strip()
+        chat_type = str(chat.get("type") or "").strip().lower()
+
+        if data.startswith("owner:"):
+            check_msg = {"chat": chat, "from": sender}
+            if not self._is_authorized(check_msg, owner_chat, allowed_users):
+                logger.warning("Rejected unauthorized owner callback=%s from chat=%s user=%s", data, chat_id, sender_id)
+                await self._answer_callback(client, token, cb_id, "No autorizado", show_alert=True)
+                return
+            parts = data.split(":")
+            action = parts[1] if len(parts) > 1 else ""
+            if action == "approve" and len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+                uid = parts[2]
+                days = int(parts[3])
+                if self.subscriptions is None:
+                    await self._answer_callback(client, token, cb_id, "Servicio no disponible", show_alert=True)
+                    return
+                res = await self.subscriptions.grant_vip_access(
+                    client,
+                    settings,
+                    telegram_user_id=uid,
+                    days=days,
+                    payment_provider="mercadopago",
+                    amount_paid=float(settings.get("tg_vip_price_ars") or 0.0),
+                    currency=str(settings.get("broadcast_currency") or "ARS"),
+                    notes="Aprobado en 1 toque por Telegram",
+                    send_dm=True,
+                    notify_owner=False,
+                )
+                sub = res.get("subscriber") or {}
+                await self._answer_callback(client, token, cb_id, "VIP aprobado")
+                await self._send(
+                    client,
+                    token,
+                    owner_chat,
+                    f"Aprobado: <code>{html.escape(uid)}</code> activo hasta {_fmt_exp_ar(sub.get('expires_at'))}.",
+                )
+                return
+            if action == "reject" and len(parts) >= 3 and parts[2].isdigit():
+                uid = parts[2]
+                await self._answer_callback(client, token, cb_id, "Solicitud rechazada")
+                if self.subscriptions is not None:
+                    await self.subscriptions.send_dm(
+                        client,
+                        token,
+                        uid,
+                        "No pudimos validar tu pago todavía. Si ya transferiste, respondé con el comprobante o intentá nuevamente.",
+                    )
+                await self._send(client, token, owner_chat, f"Solicitud rechazada para <code>{html.escape(uid)}</code>.")
+                return
+            await self._answer_callback(client, token, cb_id, "Acción inválida")
+            return
+
+        if not data.startswith("sub:"):
+            await self._answer_callback(client, token, cb_id)
+            return
+
+        if not settings.get("tg_public_bot_enabled") or chat_type != "private" or not sender_id:
+            await self._answer_callback(client, token, cb_id, "Bot público desactivado", show_alert=True)
+            return
+
+        if data == "sub:plans":
+            await self._answer_callback(client, token, cb_id)
+            text, markup = self.build_plans_message(settings)
+            await self._send(client, token, sender_id, text, reply_markup=markup)
+            return
+
+        if data == "sub:status":
+            await self._answer_callback(client, token, cb_id)
+            text, markup = await asyncio.to_thread(self.build_subscriber_status_message, sender_id, settings)
+            await self._send(client, token, sender_id, text, reply_markup=markup)
+            return
+
+        if data == "sub:buy_stars":
+            await self._answer_callback(client, token, cb_id)
+            ok = await self._send_stars_invoice(client, token, sender_id, settings)
+            if not ok:
+                await self._send(client, token, sender_id, "Los pagos con Telegram Stars no están disponibles en este momento.")
+            return
+
+        if data == "sub:buy_mp":
+            await self._answer_callback(client, token, cb_id)
+            price_ars = float(settings.get("tg_vip_price_ars") or 9900)
+            days = max(1, int(settings.get("tg_vip_duration_days") or 30))
+            currency = str(settings.get("broadcast_currency") or "ARS").upper()
+            mp_token = str(settings.get("mp_access_token") or "").strip()
+            if mp_token and self.subscriptions is not None:
+                pref = await self.subscriptions.create_mp_checkout_preference(
+                    client, settings, sender_id, str(sender.get("username") or "")
+                )
+                if pref.get("ok"):
+                    markup = {"inline_keyboard": [[{"text": f"Pagar {format_currency(price_ars, currency)}", "url": pref["init_point"]}]]}
+                    await self._send(
+                        client,
+                        token,
+                        sender_id,
+                        (
+                            f"<b>Pago automático por Mercado Pago ({days} días)</b>\n\n"
+                            "Abrí el botón para pagar. Una vez acreditado, tu acceso VIP y el enlace único llegan solos en menos de 1 minuto."
+                        ),
+                        reply_markup=markup,
+                    )
+                    return
+
+            static_link = sanitize_http_url(str(settings.get("mp_payment_link") or ""), reject_private=True)
+            if static_link and static_link.startswith("https://"):
+                markup = {
+                    "inline_keyboard": [
+                        [{"text": f"Abrir Mercado Pago ({format_currency(price_ars, currency)})", "url": static_link}],
+                        [{"text": "Ya pagué, avisar para activar", "callback_data": "sub:paid_manual"}],
+                    ]
+                }
+                await self._send(
+                    client,
+                    token,
+                    sender_id,
+                    (
+                        f"<b>Pago por Mercado Pago ({days} días)</b>\n\n"
+                        "1. Abrí el enlace de pago y completá el monto.\n"
+                        "2. Cuando termines, tocá <b>Ya pagué, avisar para activar</b> para recibir tu enlace único."
+                    ),
+                    reply_markup=markup,
+                )
+                return
+            await self._send(client, token, sender_id, "Mercado Pago todavía no está configurado.")
+            return
+
+        if data == "sub:paid_manual":
+            await self._answer_callback(client, token, cb_id, "Aviso enviado")
+            days = max(1, int(settings.get("tg_vip_duration_days") or 30))
+            username = str(sender.get("username") or "").lstrip("@")
+            full_name = " ".join(filter(None, [sender.get("first_name"), sender.get("last_name")])).strip()
+            who = f"@{username}" if username else full_name or sender_id
+            if owner_chat:
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": f"Aprobar VIP {days}d", "callback_data": f"owner:approve:{sender_id}:{days}"},
+                            {"text": "Rechazar", "callback_data": f"owner:reject:{sender_id}"},
+                        ]
+                    ]
+                }
+                await self._send(
+                    client,
+                    token,
+                    owner_chat,
+                    (
+                        "<b>Solicitud de alta VIP (Mercado Pago)</b>\n"
+                        f"Usuario: {html.escape(who)}\n"
+                        f"ID: <code>{html.escape(sender_id)}</code>\n"
+                        f"Plan: {days} días"
+                    ),
+                    reply_markup=markup,
+                )
+            await self._send(
+                client,
+                token,
+                sender_id,
+                "Listo, avisamos para validar tu pago. Apenas esté confirmado te llega acá el enlace único al canal VIP.",
+            )
+            return
+
+        await self._answer_callback(client, token, cb_id)
+
+    async def _handle_pre_checkout(
+        self, client: httpx.AsyncClient, token: str, pcq: dict[str, Any]
+    ) -> None:
+        pcq_id = str(pcq.get("id") or "")
+        payload = str(pcq.get("invoice_payload") or "")
+        ok = bool(_STARS_PAYLOAD_RE.match(payload)) and str(pcq.get("currency") or "") == "XTR"
+        body: dict[str, Any] = {"pre_checkout_query_id": pcq_id, "ok": ok}
+        if not ok:
+            body["error_message"] = "Factura inválida o vencida."
+        try:
+            await client.post(
+                f"https://api.telegram.org/bot{token}/answerPreCheckoutQuery",
+                json=body,
+                timeout=10.0,
+            )
+        except Exception as exc:
+            logger.warning("answerPreCheckoutQuery failed: %s", redact_secrets(type(exc).__name__))
+
+    async def _handle_successful_payment(
+        self, client: httpx.AsyncClient, token: str, msg: dict[str, Any], settings: dict[str, Any]
+    ) -> None:
+        sp = msg.get("successful_payment") or {}
+        if str(sp.get("currency") or "") != "XTR":
+            return
+        payload = str(sp.get("invoice_payload") or "")
+        m = _STARS_PAYLOAD_RE.match(payload)
+        if not m or self.subscriptions is None:
+            return
+        uid = m.group(1)
+        days = max(1, int(m.group(2)))
+        charge_id = str(sp.get("telegram_payment_charge_id") or "").strip()
+        amount = float(sp.get("total_amount") or 0.0)
+        sender = msg.get("from") or {}
+        username = str(sender.get("username") or "").lstrip("@")
+        full_name = " ".join(filter(None, [sender.get("first_name"), sender.get("last_name")])).strip()
+
+        await self.subscriptions.grant_vip_access(
+            client,
+            settings,
+            telegram_user_id=uid,
+            days=days,
+            payment_provider="telegram_stars",
+            payment_ref=charge_id,
+            amount_paid=amount,
+            currency="XTR",
+            username=username,
+            full_name=full_name,
+            notes="Pago automático con Telegram Stars",
+            send_dm=True,
+            notify_owner=True,
+            raw_meta={"payload": payload},
+        )
+
     async def _poll_loop(self) -> None:
         async with httpx.AsyncClient(timeout=35.0) as client:
             while not self._stop.is_set():
                 settings = self.db.get_settings()
                 enabled = bool(settings.get("telegram_enabled")) and bool(settings.get("telegram_bot_commands", True))
+                public_enabled = bool(settings.get("tg_public_bot_enabled"))
                 token = str(settings.get("telegram_bot_token") or "").strip()
                 owner_chat = str(settings.get("telegram_chat_id") or "").strip()
                 allowed_users = _parse_allowed_user_ids(settings.get("telegram_allowed_user_ids", ""))
 
-                if not (enabled and token and owner_chat and is_valid_telegram_token(token)):
+                if not (token and is_valid_telegram_token(token) and ((enabled and owner_chat) or public_enabled)):
                     await asyncio.sleep(8.0)
                     continue
 
                 try:
-                    # Use JSON-encoded allowed_updates (fixing the silent HTTP 400 bug!)
                     resp = await client.get(
                         f"https://api.telegram.org/bot{token}/getUpdates",
                         params={
                             "timeout": 25,
                             "offset": self._offset,
-                            "allowed_updates": json.dumps(["message"]),
+                            "allowed_updates": json.dumps(["message", "callback_query", "pre_checkout_query"]),
                         },
                     )
                     if resp.status_code != 200:
@@ -299,18 +787,45 @@ class TelegramCommandBot:
                     data = resp.json()
                     for upd in data.get("result") or []:
                         self._offset = max(self._offset, int(upd["update_id"]) + 1)
-                        msg = upd.get("message") or {}
-                        if not self._is_authorized(msg, owner_chat, allowed_users):
-                            sender_id = (msg.get("from") or {}).get("id")
-                            chat_id = (msg.get("chat") or {}).get("id")
-                            logger.warning(
-                                "Rejected unauthorized Telegram command from chat=%s user=%s", chat_id, sender_id
+
+                        if "pre_checkout_query" in upd:
+                            await self._handle_pre_checkout(client, token, upd["pre_checkout_query"] or {})
+                            continue
+
+                        if "callback_query" in upd:
+                            await self._handle_callback_query(
+                                client, token, owner_chat, allowed_users, upd["callback_query"] or {}, settings
                             )
                             continue
+
+                        msg = upd.get("message") or {}
+                        if msg.get("successful_payment"):
+                            await self._handle_successful_payment(client, token, msg, settings)
+                            continue
+
                         text = str(msg.get("text") or "")
-                        reply = await asyncio.to_thread(self.handle_command_text, text)
-                        if reply:
-                            await self._send(client, token, owner_chat, reply)
+                        if not text:
+                            continue
+
+                        if owner_chat and self._is_authorized(msg, owner_chat, allowed_users):
+                            if await self._handle_owner_vip_async_command(client, token, owner_chat, text, settings):
+                                continue
+                            reply = await asyncio.to_thread(self.handle_command_text, text)
+                            if reply:
+                                await self._send(client, token, owner_chat, reply)
+                            continue
+
+                        chat = msg.get("chat") or {}
+                        chat_type = str(chat.get("type") or "").strip().lower()
+                        chat_id = str(chat.get("id") or "").strip()
+                        if public_enabled and chat_type == "private" and chat_id and is_public_command(text):
+                            await self._handle_public_command(client, token, chat_id, text, settings)
+                            continue
+
+                        sender_id = (msg.get("from") or {}).get("id")
+                        logger.warning(
+                            "Rejected unauthorized Telegram command from chat=%s user=%s", chat_id, sender_id
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
