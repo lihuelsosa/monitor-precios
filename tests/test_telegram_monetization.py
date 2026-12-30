@@ -369,7 +369,7 @@ class TelegramMonetizationTests(unittest.TestCase):
         self.assertEqual(r2["count"], 100)
         self.assertTrue(r2["notified_100"])
         self.assertEqual(len(sent_texts), 1)
-        self.assertIn("Whop", sent_texts[0])
+        self.assertNotIn("Whop", sent_texts[0])
         self.assertIn("telegramchannels.me", sent_texts[0])
         self.assertIn("tlgrm.eu", sent_texts[0])
 

@@ -490,10 +490,8 @@ class SubscriptionService:
             msg = (
                 f"<b>Hito alcanzado: {count} suscriptores en {html.escape(free_channel)}</b>\n\n"
                 "Recordatorio pendiente:\n"
-                "1. Completar la verificación KYC en Whop para habilitar retiros en USD: "
-                "https://whop.com/dashboard/biz_AI3nV4TNuKVBJK/settings/verifications/\n"
-                "2. Volver a enviar el canal a TelegramChannels.me (https://telegramchannels.me/cp/media/create) "
-                "y tlgrm.eu (https://tlgrm.eu/channels), ahora que supera el mínimo de 100 miembros."
+                "1. Volver a enviar el canal a TelegramChannels.me (https://telegramchannels.me/cp/media/create).\n"
+                "2. Volver a enviar el canal a tlgrm.eu (https://tlgrm.eu/channels), ahora que supera el mínimo de 100 miembros."
             )
             if await self.send_dm(client, token, owner_chat, msg):
                 notified["100"] = {
