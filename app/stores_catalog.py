@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .country import COUNTRY, LOCAL_CURRENCY, money
+
 # Verified open public catalog configurations for Argentine electronics & hardware stores.
 DEFAULT_STORES: list[dict[str, Any]] = [
     {
@@ -2035,6 +2037,24 @@ DEFAULT_STORES: list[dict[str, Any]] = [
     },
 ]
 
+# ---- Country selection: non-AR instances load their own verified catalog (app/stores_catalog_<cc>.py) ----
+if COUNTRY.code != "AR":
+    import importlib
+
+    _cc_mod = importlib.import_module(f".stores_catalog_{COUNTRY.code.lower()}", __package__)
+    _ml_template = next(s for s in DEFAULT_STORES if s["id"] == "mercadolibre")
+    _ml_store = {
+        **_ml_template,
+        "name": f"Mercado Libre {COUNTRY.code}",
+        "base_url": f"https://www.{COUNTRY.ml_domain}",
+        "queries": list(getattr(_cc_mod, f"{COUNTRY.code}_ML_CATEGORIES")),
+    }
+    # ML runs under the fixed id "mercadolibre" (OAuth endpoints rely on it), so drop any catalog-level ML entry.
+    DEFAULT_STORES = [
+        *(s for s in getattr(_cc_mod, f"{COUNTRY.code}_STORES") if s.get("adapter") != "mercadolibre"),
+        _ml_store,
+    ]
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "hunting_profile": "sniper",  # sniper | arbitrage | deals
     "scan_interval_minutes": 3,
@@ -2044,7 +2064,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "turbo_fast_lane_seconds": 30,
     "historical_drop_pct": 55.0,
     "bug_drop_pct": 65.0,
-    "min_reference_price_ars": 200000.0,
+    "min_reference_price_ars": money(200000.0),
     "only_high_liquidity_alerts": False,
     "min_margin_ars": 0.0,
     "csi_monthly_rate_pct": 2.5,
@@ -2053,7 +2073,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "csi_deal_min_savings_pct": 48.0,
     "list_discount_enabled": False,
     "list_discount_pct": 80.0,
-    "list_discount_min_list_price": 250000.0,
+    "list_discount_min_list_price": money(250000.0),
     "list_discount_official_only": True,
     "market_outlier_enabled": True,
     "market_outlier_pct": 55.0,
@@ -2063,7 +2083,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "digit_error_enabled": False,
     "auto_open_critical_url": False,
     "usd_rate_source": "bolsa",  # bolsa (MEP) | blue | oficial
-    "postal_code": "1425",
+    "postal_code": COUNTRY.default_postal_code,
     "verify_delivery_before_alert": True,
     "exclude_accessories": True,
     "alert_cooldown_hours": 6,
@@ -2074,9 +2094,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "telegram_allowed_user_ids": "",
     "telegram_bot_token": "",
     "telegram_chat_id": "",
-    "broadcast_region": "AR",
-    "broadcast_currency": "ARS",
-    "broadcast_brand_name": "Cazador de Precios AR",
+    "broadcast_region": COUNTRY.code,
+    "broadcast_currency": LOCAL_CURRENCY,
+    "broadcast_brand_name": COUNTRY.brand_name,
     "tg_vip_enabled": False,
     "tg_vip_channel_id": "",
     "tg_vip_min_score": 75,
@@ -2088,7 +2108,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tg_vip_cta_url": "",
     "tg_public_bot_enabled": False,
     "tg_bot_username": "",
-    "tg_vip_price_ars": 9900,
+    "tg_vip_price_ars": 9900 if COUNTRY.code == "AR" else 99,
     "tg_vip_price_stars": 450,
     "tg_vip_duration_days": 30,
     "tg_referral_enabled": True,

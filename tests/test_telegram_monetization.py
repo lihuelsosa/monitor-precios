@@ -111,7 +111,7 @@ class TelegramMonetizationTests(unittest.TestCase):
     def test_currency_format_and_secret_redaction(self) -> None:
         self.assertEqual(format_currency(199999, "ARS"), "$199.999")
         self.assertEqual(format_currency(120, "USD"), "US$ 120")
-        self.assertEqual(format_currency(2500, "MXN"), "MX$ 2.500")
+        self.assertEqual(format_currency(2500, "MXN"), "MX$ 2,500")
         self.assertEqual(format_currency(150000, "CLP"), "CLP$ 150.000")
         self.assertEqual(format_currency(1200, "BRL"), "R$ 1.200")
         red = redact_secrets("Bearer APP_USR-998877-ABCDEF_12345 /bot123:XYZ")

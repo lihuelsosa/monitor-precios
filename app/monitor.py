@@ -40,6 +40,7 @@ from .market import (
 from .models import ProductSnapshot
 from .notifier import EventBus, Notifier
 from .stores_catalog import DEFAULT_STORES
+from .country import COUNTRY, money
 
 logger = logging.getLogger("monitor-precios")
 
@@ -137,10 +138,10 @@ class PriceMonitorService:
 
     @staticmethod
     def is_turbo_window() -> bool:
-        """Argentina peak price-update windows: 23:50-01:45 & 08:55-11:30 ART (UTC-3)."""
-        art = datetime.now(timezone(timedelta(hours=-3)))
-        hm = art.hour * 60 + art.minute
-        return hm >= (23 * 60 + 50) or hm <= (1 * 60 + 45) or (8 * 60 + 55 <= hm <= 11 * 60 + 30)
+        """Peak price-update windows in the active country's local time (see country.peak_windows_local)."""
+        local = datetime.now(COUNTRY.tz)
+        hm = local.hour * 60 + local.minute
+        return any(start <= hm <= end for start, end in COUNTRY.peak_windows_local)
 
     def start(self) -> None:
         self._stop_event.clear()
@@ -250,7 +251,7 @@ class PriceMonitorService:
 
         all_prods = self.db.list_all_in_stock_products()
         settings = self.db.get_settings()
-        min_ref = float(settings.get("min_reference_price_ars", 200000.0))
+        min_ref = float(settings.get("min_reference_price_ars", money(200000.0)))
         csi_rate = float(settings.get("csi_monthly_rate_pct", 2.5))
 
         mindex = build_market_index(all_prods)
@@ -573,7 +574,7 @@ class PriceMonitorService:
                         logger.info("Suppressed stale-cache price (%s vs %s): %s", cand.price, live_chk, cand.title)
                         continue
                     if live_chk > 0 and live_chk < cand.price * 0.92:
-                        cand.reason = f"{cand.reason} — ¡Descuento extra en carrito: ${live_chk:,.0f}!".replace(",", ".")
+                        cand.reason = f"{cand.reason} — ¡Descuento extra en carrito: ${live_chk:,.0f}!".replace(",", COUNTRY.thousands_sep)
                     if delivery.get("message"):
                         cand.reason = f"{cand.reason} — {delivery['message']}"
                     alert_record = self.db.create_alert_if_not_suppressed(cand, cooldown_hours)
@@ -685,7 +686,7 @@ class PriceMonitorService:
 
             def _compute_all():
                 all_prods = self.db.list_all_in_stock_products()
-                min_ref = float(settings.get("min_reference_price_ars", 200000.0))
+                min_ref = float(settings.get("min_reference_price_ars", money(200000.0)))
                 csi_rate = float(settings.get("csi_monthly_rate_pct", 2.5))
                 mindex = build_market_index(all_prods)
                 opps = compute_market_opportunities(

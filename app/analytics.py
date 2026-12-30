@@ -5,6 +5,8 @@ import re
 import unicodedata
 from typing import Any
 
+from .country import COUNTRY, LOCAL_CURRENCY, fmt_money, money
+
 HIGH_LIQUIDITY_RE = re.compile(
     r"\b(iphone\s*1[3-7]|macbook|ipad|playstation\s*5|ps5|nintendo\s*switch|xbox\s*series|"
     r"rtx\s*[4-5]0[6-9]0|rx\s*[7-9][7-9]00|rx\s*9070|galaxy\s*s\s*2[4-6]|galaxy\s*z\s*(?:fold|flip)|"
@@ -104,11 +106,11 @@ def classify_error_forensics(
         tag = "Error de 1 cero (÷10)"
     elif (
         usd_rate > 0
-        and price < 15000.0
+        and price < money(15000.0)
         and (reference_price / usd_rate) > 50.0
         and 0.55 <= (reference_price / (price * usd_rate)) <= 1.65
     ):
-        tag = "Cargado en USD como ARS"
+        tag = f"Cargado en USD como {LOCAL_CURRENCY}"
     elif ratio >= 3.0:
         tag = "Posible error de carga"
 
@@ -151,7 +153,7 @@ HUNTING_PROFILES: dict[str, dict[str, Any]] = {
             "high_fulfillment_outlier_pct": 45.0,
             "spec_outlier_enabled": True,
             "list_discount_enabled": False,
-            "min_reference_price_ars": 200000.0,
+            "min_reference_price_ars": money(200000.0),
             "only_high_liquidity_alerts": False,
             "min_margin_ars": 0.0,
             "csi_deal_alert_enabled": True,
@@ -159,7 +161,7 @@ HUNTING_PROFILES: dict[str, dict[str, Any]] = {
     },
     "arbitrage": {
         "label": "Reventa / Arbitraje (Alta liquidez)",
-        "description": "Solo alta liquidez (iPhone, MacBook, PS5, Switch, RTX/RX, Galaxy S, Ryzen/Core, Strymon, Elektron, Moog, Minilogue, MPC, HX Stomp, TR-8S) con margen >= $300.000.",
+        "description": "Solo alta liquidez (iPhone, MacBook, PS5, Switch, RTX/RX, Galaxy S, Ryzen/Core, Strymon, Elektron, Moog, Minilogue, MPC, HX Stomp, TR-8S) con margen >= " + fmt_money(money(300000.0)) + ".",
         "patch": {
             "hunting_profile": "arbitrage",
             "historical_drop_pct": 40.0,
@@ -168,15 +170,15 @@ HUNTING_PROFILES: dict[str, dict[str, Any]] = {
             "market_outlier_pct": 40.0,
             "spec_outlier_enabled": True,
             "list_discount_enabled": False,
-            "min_reference_price_ars": 350000.0,
+            "min_reference_price_ars": money(350000.0),
             "only_high_liquidity_alerts": True,
-            "min_margin_ars": 300000.0,
+            "min_margin_ars": money(300000.0),
             "csi_deal_alert_enabled": False,
         },
     },
     "deals": {
         "label": "Cazador de Gangas (Ofertas 35%+ y CSI)",
-        "description": "Captura ofertas flash fuertes (35%+) y compras ganadoras en 12+ cuotas sin interés.",
+        "description": "Captura ofertas flash fuertes (35%+) y compras ganadoras en 12+ " + COUNTRY.installments_label + ".",
         "patch": {
             "hunting_profile": "deals",
             "historical_drop_pct": 35.0,
@@ -185,7 +187,7 @@ HUNTING_PROFILES: dict[str, dict[str, Any]] = {
             "market_outlier_pct": 35.0,
             "spec_outlier_enabled": True,
             "list_discount_enabled": False,
-            "min_reference_price_ars": 150000.0,
+            "min_reference_price_ars": money(150000.0),
             "only_high_liquidity_alerts": False,
             "min_margin_ars": 0.0,
             "csi_deal_alert_enabled": True,

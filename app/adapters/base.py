@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..models import ProductSnapshot
+from ..country import COUNTRY, LOCAL_CURRENCY
 
 logger = logging.getLogger("monitor-precios.adapters")
 
@@ -23,7 +24,7 @@ DEFAULT_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
     "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "es-AR,es;q=0.9,en;q=0.8",
+    "Accept-Language": f"es-{COUNTRY.code},es;q=0.9,en;q=0.8",
     "Sec-Fetch-Dest": "empty",
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-origin",
@@ -52,7 +53,7 @@ _PLACEHOLDER_INT_SET: frozenset[int] = frozenset(
 def is_non_ars_currency(currency_code: str = "", raw_text: str = "") -> bool:
     """Return True if currency code or raw price text indicates a non-ARS currency (e.g. USD/EUR)."""
     code = str(currency_code or "").strip().upper()
-    if code and code != "ARS":
+    if code and code != LOCAL_CURRENCY:
         return True
     if raw_text and _NON_ARS_TEXT_RE.search(str(raw_text)):
         return True

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .country import COUNTRY, LOCAL_CURRENCY, fmt_money
 from .adapters.base import sanitize_http_url
 
 logger = logging.getLogger("monitor-precios.notifier")
@@ -82,12 +83,16 @@ def _safe_md_url(url: str) -> str:
 
 
 def format_ars(value: float) -> str:
-    return f"${value:,.0f}".replace(",", ".")
+    """Local-currency price (name kept for compatibility): AR $199.999, MX $199,999."""
+    return fmt_money(value)
 
 
-def format_currency(value: float, currency: str = "ARS") -> str:
-    code = str(currency or "ARS").strip().upper()
-    num = f"{float(value):,.0f}".replace(",", ".")
+def format_currency(value: float, currency: str = LOCAL_CURRENCY) -> str:
+    code = str(currency or LOCAL_CURRENCY).strip().upper()
+    if code == LOCAL_CURRENCY:
+        return fmt_money(value)
+    sep = "," if code in ("USD", "MXN") else "."
+    num = f"{float(value):,.0f}".replace(",", sep)
     prefixes = {
         "ARS": "$",
         "USD": "US$ ",
@@ -102,7 +107,7 @@ def format_currency(value: float, currency: str = "ARS") -> str:
 def format_usd(value: float, usd_rate: float) -> str:
     if usd_rate <= 0 or value <= 0:
         return ""
-    return f"US$ {value / usd_rate:,.0f}".replace(",", ".")
+    return f"US$ {value / usd_rate:,.0f}".replace(",", COUNTRY.thousands_sep)
 
 
 class EventBus:
@@ -285,7 +290,7 @@ class Notifier:
             "digit_error": "POSIBLE FALTA DE CEROS",
             "price_error": "POSIBLE ERROR DE PRECIO",
             "market_outlier": "ANOMALÍA DE MERCADO",
-            "csi_deal": "OPORTUNIDAD EN CUOTAS SIN INTERÉS",
+            "csi_deal": "OPORTUNIDAD EN " + COUNTRY.installments_label.upper(),
             "watchlist_hit": "OBJETIVO ALCANZADO",
             "historical_drop": "CAÍDA FUERTE",
             "list_discount": "DESCUENTO EXTREMO",
@@ -404,7 +409,7 @@ class Notifier:
         chat_id = str(settings["telegram_chat_id"]).strip()
         csi_n = int(alert.get("max_csi") or 0)
         csi_v = float(alert.get("csi_value") or 0.0)
-        csi_line = f"Cuotas: <b>{csi_n} sin interés de {format_ars(csi_v)}</b>\n" if csi_n >= 2 and csi_v > 0 else ""
+        csi_line = f"Financiación: <b>{csi_n} {COUNTRY.installments_label} de {format_ars(csi_v)}</b>\n" if csi_n >= 2 and csi_v > 0 else ""
         err_tag = str(alert.get("error_tag") or "")
         margin_val = float(alert.get("margin_ars") or 0.0)
         liq = str(alert.get("liquidity") or "")
@@ -482,7 +487,7 @@ class Notifier:
             {"name": "Vendedor", "value": str(alert.get("seller_name") or alert["store_name"])[:1000] or "-", "inline": True},
         ]
         if csi_n >= 2 and csi_v > 0:
-            fields.append({"name": "Financiación", "value": f"{csi_n} CSI de {format_ars(csi_v)}", "inline": True})
+            fields.append({"name": "Financiación", "value": f"{csi_n} {COUNTRY.installments_short} de {format_ars(csi_v)}", "inline": True})
         if alert.get("error_tag"):
             fields.append({"name": "Diagnóstico", "value": str(alert["error_tag"])[:1000], "inline": True})
         if float(alert.get("margin_ars") or 0) > 0:

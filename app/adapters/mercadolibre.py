@@ -11,7 +11,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
+from ..country import COUNTRY, LOCAL_CURRENCY
 from ..models import ProductSnapshot
+
+_SITE = COUNTRY.ml_site
+_DOMAIN = COUNTRY.ml_domain
 from .base import (
     DEFAULT_HEADERS,
     StoreAdapter,
@@ -51,7 +55,7 @@ def build_ml_auth_url(
         params["code_challenge_method"] = "S256"
     if state:
         params["state"] = state
-    return f"https://auth.mercadolibre.com.ar/authorization?{urlencode(params)}"
+    return f"https://auth.{_DOMAIN}/authorization?{urlencode(params)}"
 
 
 def extract_auth_code(raw_input: str) -> str:
@@ -116,9 +120,9 @@ async def diagnose_ml_token(client: httpx.AsyncClient, access_token: str) -> dic
     checks: dict[str, Any] = {}
     endpoints = [
         ("users_me", "https://api.mercadolibre.com/users/me"),
-        ("site_search", "https://api.mercadolibre.com/sites/MLA/search?category=MLA1055&limit=2"),
-        ("highlights", "https://api.mercadolibre.com/highlights/MLA/category/MLA1055"),
-        ("catalog_products", "https://api.mercadolibre.com/products/search?site_id=MLA&status=active&q=samsung&limit=2"),
+        ("site_search", f"https://api.mercadolibre.com/sites/{_SITE}/search?q=samsung&limit=2"),
+        ("highlights", f"https://api.mercadolibre.com/highlights/{_SITE}/category/{_SITE}1055"),
+        ("catalog_products", f"https://api.mercadolibre.com/products/search?site_id={_SITE}&status=active&q=samsung&limit=2"),
     ]
     for name, url in endpoints:
         try:
@@ -202,7 +206,7 @@ class MercadoLibreAdapter(StoreAdapter):
             return None
         item_id = str(item.get("id") or "").strip()
         title = (item.get("title") or "").strip()
-        currency = str(item.get("currency_id") or "ARS").strip().upper()
+        currency = str(item.get("currency_id") or LOCAL_CURRENCY).strip().upper()
         if is_non_ars_currency(currency, title):
             return None
         price = self._safe_float(item.get("price"))
@@ -223,7 +227,7 @@ class MercadoLibreAdapter(StoreAdapter):
         official_store_id = item.get("official_store_id")
 
         thumb = sanitize_http_url(str(item.get("thumbnail") or "").replace("http://", "https://"))
-        permalink = sanitize_http_url(str(item.get("permalink") or f"https://articulo.mercadolibre.com.ar/{item_id}"))
+        permalink = sanitize_http_url(str(item.get("permalink") or f"https://articulo.{_DOMAIN}/{item_id}"))
         if not permalink:
             return None
 
@@ -249,7 +253,7 @@ class MercadoLibreAdapter(StoreAdapter):
             title=title,
             price=round(price, 2),
             list_price=list_price,
-            currency="ARS",
+            currency=LOCAL_CURRENCY,
             in_stock=in_stock,
             stock_qty=qty,
             url=permalink,
@@ -266,7 +270,7 @@ class MercadoLibreAdapter(StoreAdapter):
         if not isinstance(prod, dict):
             return None
         buy_box = prod.get("buy_box_winner") or {}
-        currency = str(buy_box.get("currency_id") or "ARS").strip().upper()
+        currency = str(buy_box.get("currency_id") or LOCAL_CURRENCY).strip().upper()
         if is_non_ars_currency(currency):
             return None
         price = self._safe_float(buy_box.get("price"))
@@ -279,7 +283,7 @@ class MercadoLibreAdapter(StoreAdapter):
         pics = prod.get("pictures") or []
         thumb = sanitize_http_url(str(pics[0].get("url") or "").replace("http://", "https://")) if pics and isinstance(pics[0], dict) else ""
         # Stable external_id keyed by catalog product id so buy-box seller rotation preserves history!
-        url = f"https://www.mercadolibre.com.ar/p/{pid}"
+        url = f"https://www.{_DOMAIN}/p/{pid}"
         return ProductSnapshot(
             store_id=self.store_id,
             store_name=self.store_name,
@@ -287,7 +291,7 @@ class MercadoLibreAdapter(StoreAdapter):
             title=title,
             price=round(price, 2),
             list_price=list_price,
-            currency="ARS",
+            currency=LOCAL_CURRENCY,
             in_stock=bool(buy_box),
             url=url,
             image_url=thumb,
@@ -300,7 +304,7 @@ class MercadoLibreAdapter(StoreAdapter):
         self, client: httpx.AsyncClient, headers: dict[str, str], category_id: str, label: str
     ) -> list[ProductSnapshot]:
         r = await polite_request(
-            client, "GET", f"{self.API_BASE}/highlights/MLA/category/{category_id}",
+            client, "GET", f"{self.API_BASE}/highlights/{_SITE}/category/{category_id}",
             headers=headers, retries=1, timeout=15.0,
         )
         if r.status_code != 200:
@@ -372,7 +376,7 @@ class MercadoLibreAdapter(StoreAdapter):
                     }
                     if page_idx >= 1:
                         params["sort"] = "price_asc"
-                    url = f"{self.API_BASE}/sites/MLA/search"
+                    url = f"{self.API_BASE}/sites/{_SITE}/search"
                     try:
                         resp = await polite_request(client, "GET", url, params=params, headers=headers, retries=2, timeout=15.0)
                     except httpx.HTTPError as exc:
@@ -419,7 +423,7 @@ class MercadoLibreAdapter(StoreAdapter):
         self, client: httpx.AsyncClient, url: str, settings: dict[str, Any]
     ) -> ProductSnapshot | None:
         raw_url = (url or "").strip()
-        if not raw_url.upper().startswith("MLA") and not is_valid_store_host(raw_url, "mercadolibre.com.ar"):
+        if not raw_url.upper().startswith(_SITE) and not is_valid_store_host(raw_url, _DOMAIN):
             return None
         token = (settings.get("ml_access_token") or "").strip()
         if not token:
@@ -439,13 +443,13 @@ class MercadoLibreAdapter(StoreAdapter):
             return r
 
         try:
-            m_prod = re.search(r"/p/(MLA\d+)", raw_url, re.I)
+            m_prod = re.search(rf"/p/({_SITE}\d+)", raw_url, re.I)
             if m_prod:
                 rp = await _get(f"{self.API_BASE}/products/{m_prod.group(1).upper()}")
                 if rp.status_code == 200:
                     return self._parse_catalog_product(rp.json())
 
-            m = re.search(r"(MLA-?\d+)", raw_url.upper())
+            m = re.search(rf"({_SITE}-?\d+)", raw_url.upper())
             if not m:
                 return None
             item_id = m.group(1).replace("-", "")

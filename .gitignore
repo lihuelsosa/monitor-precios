@@ -12,3 +12,4 @@ Monitor de Precios.exe
 launcher/app.ico
 .env
 .DS_Store
+data-*/

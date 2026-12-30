@@ -8,6 +8,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from ..country import COUNTRY, LOCAL_CURRENCY
 from ..models import ProductSnapshot
 from .base import (
     DEFAULT_HEADERS,
@@ -273,7 +274,7 @@ class VtexAdapter(StoreAdapter):
             title=title,
             price=price,
             list_price=list_price,
-            currency="ARS",
+            currency=LOCAL_CURRENCY,
             in_stock=any_available,
             stock_qty=stock_qty,
             url=prod_url,
@@ -501,7 +502,7 @@ class VtexAdapter(StoreAdapter):
                 json={
                     "items": [{"id": str(sku_id), "quantity": 1, "seller": str(seller_id or "1")}],
                     "postalCode": cp,
-                    "country": "ARG",
+                    "country": COUNTRY.vtex_country,
                 },
                 timeout=12.0,
             )
@@ -599,7 +600,7 @@ class VtexAdapter(StoreAdapter):
                 est = f"{num} día" if num == "1" else f"{num} días"
             else:
                 est = raw_est
-            ship_txt = "envío gratis" if ship_ars <= 0 else f"envío ${ship_ars:,.0f}".replace(",", ".")
+            ship_txt = "envío gratis" if ship_ars <= 0 else f"envío ${ship_ars:,.0f}".replace(",", COUNTRY.thousands_sep)
             promo_note = f", promos en carrito: {', '.join(promos[:2])}" if promos else ""
             msg = f"Disponible para CP {cp} ({sla_name}, {ship_txt}" + (f", {est}" if est else "") + f"{promo_note})"
             return {

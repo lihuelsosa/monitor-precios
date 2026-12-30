@@ -13,6 +13,7 @@ import httpx
 
 from .adapters.base import is_safe_public_url, sanitize_http_url
 from .analytics import HUNTING_PROFILES
+from .country import COUNTRY, LOCAL_CURRENCY
 from .notifier import format_ars, format_currency, format_usd, is_valid_telegram_token, redact_secrets, truncate_lines_safe
 
 if TYPE_CHECKING:
@@ -52,7 +53,7 @@ def _fmt_exp_ar(iso_str: str | None) -> str:
         dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone(timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M")
+        return dt.astimezone(COUNTRY.tz).strftime("%d/%m/%Y %H:%M")
     except ValueError:
         return str(iso_str)[:16]
 
@@ -216,10 +217,10 @@ class TelegramCommandBot:
             return False
 
     def build_plans_message(self, settings: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        brand = str(settings.get("broadcast_brand_name") or "Cazador de Precios AR").strip()
+        brand = str(settings.get("broadcast_brand_name") or COUNTRY.brand_name).strip()
         days = max(1, int(settings.get("tg_vip_duration_days") or 30))
         price_ars = float(settings.get("tg_vip_price_ars") or 9900)
-        currency = str(settings.get("broadcast_currency") or "ARS").upper()
+        currency = str(settings.get("broadcast_currency") or LOCAL_CURRENCY).upper()
         stars = int(settings.get("tg_vip_price_stars") or 0)
         delay_min = max(1, int(settings.get("tg_free_delay_minutes") or 20))
         mp_ready = bool(str(settings.get("mp_access_token") or "").strip()) or bool(
@@ -234,7 +235,7 @@ class TelegramCommandBot:
         text = (
             f"<b>{html.escape(brand)} VIP</b>\n\n"
             f"Alertas en tiempo real (sin los {delay_min} min de espera del canal gratis) sobre errores de precio, "
-            "caídas reales y cuotas sin interés en 46 tiendas de Argentina, con stock verificado y link directo al carrito.\n\n"
+            f"caídas reales y {COUNTRY.installments_label} en {COUNTRY.stores_pitch}, con stock verificado y link directo al carrito.\n\n"
             f"{price_line}\n\n"
             "Elegí tu medio de pago:"
         )
@@ -265,7 +266,7 @@ class TelegramCommandBot:
         rewards_earned = stats["rewarded_total"] // needed
         progress = stats["verified_unrewarded"]
         ref_link = f"https://t.me/{bot_user}?start=ref_{user_id}" if bot_user else ""
-        share_text = f"Mirá este canal de alertas de errores de precio y cuotas en 104 tiendas de Argentina ({free_channel}):"
+        share_text = f"Mirá este canal de alertas de errores de precio y {COUNTRY.installments_label} en {COUNTRY.share_pitch} ({free_channel}):"
         share_url = (
             f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={quote(share_text, safe='')}"
             if ref_link
@@ -337,7 +338,7 @@ class TelegramCommandBot:
                 payment_provider="referral",
                 payment_ref=f"ref:{ref_uid}:{earned}",
                 amount_paid=0.0,
-                currency="ARS",
+                currency=LOCAL_CURRENCY,
                 notes=f"Premio referidos ({earned}/{max_rewards})",
                 send_dm=True,
                 notify_owner=True,
@@ -359,7 +360,7 @@ class TelegramCommandBot:
             exp_txt = _fmt_exp_ar(sub.get("expires_at"))
             text = (
                 "<b>Tu acceso VIP está activo</b>\n\n"
-                f"Vencimiento: <b>{html.escape(exp_txt)}</b> (hora Argentina)\n"
+                f"Vencimiento: <b>{html.escape(exp_txt)}</b> ({COUNTRY.tz_label})\n"
                 f"Medio registrado: {html.escape(str(sub.get('payment_provider') or 'manual'))}"
             )
             markup = {"inline_keyboard": [[{"text": "Renovar o sumar días", "callback_data": "sub:plans"}]]}
@@ -390,7 +391,7 @@ class TelegramCommandBot:
                 "/estado — Resumen en vivo, modo Turbo y escudo\n"
                 "/buscar <i>texto</i> — 6 precios más baratos en todas las tiendas\n"
                 "/ofertas — Mejores oportunidades debajo del mercado\n"
-                "/seguir <i>palabra o URL</i> [precio o 550usd] — Crea regla en ARS o USD\n"
+                f"/seguir <i>palabra o URL</i> [precio o 550usd] — Crea regla en {LOCAL_CURRENCY} o USD\n"
                 "/perfil <i>sniper|arbitrage|deals</i> — Cambia perfil de caza\n"
                 "/reglas — Lista tus reglas activas\n"
                 "/escanear — Dispara un escaneo inmediato\n"
@@ -409,7 +410,7 @@ class TelegramCommandBot:
             return (
                 "<b>Resumen VIP (30 días)</b>\n"
                 f"VIP activos: {ms['active_subscribers']} (vencen en 48 h: {ms['expiring_48h']})\n"
-                f"Ingresos ARS: {format_ars(rev.get('ARS', 0.0))}\n"
+                f"Ingresos {LOCAL_CURRENCY}: {format_ars(rev.get(LOCAL_CURRENCY, 0.0))}\n"
                 f"Ingresos USD: {format_currency(rev.get('USD', 0.0), 'USD')}\n"
                 f"Ingresos Stars: {int(rev.get('XTR', 0))} XTR\n"
                 f"Enviados hoy: VIP {ms['sent_vip_today']}, Gratis {ms['sent_free_today']}\n"
@@ -459,8 +460,13 @@ class TelegramCommandBot:
             shield = rt.get("shield") or {}
             estado = "En pausa" if rt["paused"] else ("Escaneando" if rt["scanning"] else "Activo")
             turbo = "Sí (30 s)" if rt.get("turbo_active") else "Normal"
-            tot_fmt = f"{st['total_products']:,}".replace(",", ".")
-            stk_fmt = f"{st['in_stock_products']:,}".replace(",", ".")
+            tot_fmt = f"{st['total_products']:,}".replace(",", COUNTRY.thousands_sep)
+            stk_fmt = f"{st['in_stock_products']:,}".replace(",", COUNTRY.thousands_sep)
+            fx_line = (
+                f"Dólar MEP: {format_ars(fx_snap['mep'])} / Blue: {format_ars(fx_snap['blue'])}\n"
+                if COUNTRY.code == "AR"
+                else f"Dólar: {fx_snap['oficial']:.2f} {LOCAL_CURRENCY}\n"
+            )
             return (
                 f"<b>Estado del Monitor: {estado}</b>\n"
                 f"Perfil: {html.escape(str(rt.get('hunting_profile', 'sniper')))} — Turbo: {turbo}\n"
@@ -468,8 +474,8 @@ class TelegramCommandBot:
                 f"Alertas sin leer: {st['unacked_alerts']} — Reglas activas: {st['active_rules']}\n"
                 f"Escudo CP/caché: {shield.get('ghosts_blocked', 0)} fantasmas, "
                 f"{shield.get('stale_prices_blocked', 0)} cachés viejas bloqueadas\n"
-                f"Dólar MEP: {format_ars(fx_snap['mep'])} / Blue: {format_ars(fx_snap['blue'])}\n"
-                f"Oportunidades: {rt['opportunities_count']} | CSI: {rt['csi_deals_count']}"
+                f"{fx_line}"
+                f"Oportunidades: {rt['opportunities_count']}, {COUNTRY.installments_short}: {rt['csi_deals_count']}"
             )
 
         if cmd == "/perfil":
@@ -492,7 +498,7 @@ class TelegramCommandBot:
             lines = [f"<b>Más baratos para: {html.escape(arg)}</b>"]
             for p in items:
                 u = format_usd(float(p["current_price"]), rate)
-                csi = f", {p['max_csi']} CSI" if (p.get("max_csi") or 0) >= 2 else ""
+                csi = f", {p['max_csi']} {COUNTRY.installments_short}" if (p.get("max_csi") or 0) >= 2 else ""
                 purl = sanitize_http_url(str(p.get("url") or ""))
                 title_h = html.escape(p["title"][:60])
                 link_h = f'<a href="{html.escape(purl, quote=True)}">{title_h}</a>' if purl else title_h
@@ -509,7 +515,7 @@ class TelegramCommandBot:
                 return "Todavía se están calculando las oportunidades de mercado."
             lines = ["<b>Top Oportunidades (debajo del consenso)</b>"]
             for d in opps:
-                csi = f", {d['max_csi']} CSI" if (d.get("max_csi") or 0) >= 2 else ""
+                csi = f", {d['max_csi']} {COUNTRY.installments_short}" if (d.get("max_csi") or 0) >= 2 else ""
                 durl = sanitize_http_url(str(d.get("url") or ""))
                 title_h = html.escape(d["title"][:58])
                 link_h = f'<a href="{html.escape(durl, quote=True)}">{title_h}</a>' if durl else title_h
@@ -562,7 +568,7 @@ class TelegramCommandBot:
                     }
                 )
             if max_price_usd:
-                obj = f" (máx US$ {max_price_usd:,.0f})".replace(",", ".")
+                obj = f" (máx US$ {max_price_usd:,.0f})".replace(",", COUNTRY.thousands_sep)
             elif max_price:
                 obj = f" (máx {format_ars(max_price)})"
             else:
@@ -577,7 +583,7 @@ class TelegramCommandBot:
             for r in rules[:12]:
                 st = "ON" if r["enabled"] else "OFF"
                 if r.get("max_price_usd"):
-                    mp = f"máx US$ {float(r['max_price_usd']):,.0f}".replace(",", ".")
+                    mp = f"máx US$ {float(r['max_price_usd']):,.0f}".replace(",", COUNTRY.thousands_sep)
                 elif r.get("max_price"):
                     mp = f"máx {format_ars(float(r['max_price']))}"
                 else:
@@ -700,7 +706,7 @@ class TelegramCommandBot:
                         client,
                         token,
                         chat_id,
-                        "<b>Bienvenido a Cazador de Precios AR</b>\n\n"
+                        f"<b>Bienvenido a {html.escape(COUNTRY.brand_name)}</b>\n\n"
                         "Para validar la invitación de tu amigo, unite al canal público gratis y después tocá el botón de validación.",
                         reply_markup={"inline_keyboard": rows},
                     )
@@ -756,7 +762,7 @@ class TelegramCommandBot:
                     days=days,
                     payment_provider="mercadopago",
                     amount_paid=float(settings.get("tg_vip_price_ars") or 0.0),
-                    currency=str(settings.get("broadcast_currency") or "ARS"),
+                    currency=str(settings.get("broadcast_currency") or LOCAL_CURRENCY),
                     notes="Aprobado en 1 toque por Telegram",
                     send_dm=True,
                     notify_owner=False,
@@ -865,7 +871,7 @@ class TelegramCommandBot:
             await self._answer_callback(client, token, cb_id)
             price_ars = float(settings.get("tg_vip_price_ars") or 9900)
             days = max(1, int(settings.get("tg_vip_duration_days") or 30))
-            currency = str(settings.get("broadcast_currency") or "ARS").upper()
+            currency = str(settings.get("broadcast_currency") or LOCAL_CURRENCY).upper()
             mp_token = str(settings.get("mp_access_token") or "").strip()
             if mp_token and self.subscriptions is not None:
                 pref = await self.subscriptions.create_mp_checkout_preference(

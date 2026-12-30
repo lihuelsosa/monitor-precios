@@ -5,8 +5,25 @@ services:
     restart: unless-stopped
     environment:
       - TZ=America/Argentina/Buenos_Aires
+      - MONITOR_COUNTRY=AR
       - MONITOR_DATA_DIR=/app/data
     ports:
       - "127.0.0.1:8765:8765"
     volumes:
       - ./data:/app/data
+
+  # Mexico instance: own DB, own Telegram bot and channels. Start with:
+  #   docker compose --profile mx up -d --build
+  monitor-precios-mx:
+    build: .
+    container_name: monitor-precios-mx
+    restart: unless-stopped
+    profiles: ["mx"]
+    environment:
+      - TZ=America/Mexico_City
+      - MONITOR_COUNTRY=MX
+      - MONITOR_DATA_DIR=/app/data
+    ports:
+      - "127.0.0.1:8766:8765"
+    volumes:
+      - ./data-mx:/app/data

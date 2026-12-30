@@ -32,6 +32,7 @@ from .adapters.mercadolibre import (
     generate_pkce_pair,
 )
 from .analytics import HUNTING_PROFILES, compute_csi_present_value
+from .country import COUNTRY, LOCAL_CURRENCY
 from .db import Database
 from .fx import FxService
 from .monitor import PriceMonitorService
@@ -84,16 +85,17 @@ SECRET_SETTING_KEYS: tuple[str, ...] = (
     "ml_access_token",
     "ml_refresh_token",
 )
+_PANEL_PORT = str(os.environ.get("MONITOR_PANEL_PORT") or ("8765" if COUNTRY.code == "AR" else "8766")).strip()
 _ALLOWED_ORIGINS = {
-    "http://127.0.0.1:8765",
-    "http://localhost:8765",
+    f"http://127.0.0.1:{_PANEL_PORT}",
+    f"http://localhost:{_PANEL_PORT}",
     *(["http://testserver"] if _TEST_MODE else []),
 }
 _ALLOWED_HOSTS = [
     "127.0.0.1",
     "localhost",
-    "127.0.0.1:8765",
-    "localhost:8765",
+    f"127.0.0.1:{_PANEL_PORT}",
+    f"localhost:{_PANEL_PORT}",
     *(["testserver"] if _TEST_MODE else []),
 ]
 _CSP_HEADER = (
@@ -313,7 +315,7 @@ class SettingsPatch(BaseModel):
     tg_vip_cta_url: str | None = Field(default=None, max_length=300)
     tg_public_bot_enabled: bool | None = None
     tg_bot_username: str | None = Field(default=None, max_length=64)
-    tg_vip_price_ars: float | None = Field(default=None, ge=100, le=5_000_000)
+    tg_vip_price_ars: float | None = Field(default=None, ge=10, le=5_000_000)
     tg_vip_price_stars: int | None = Field(default=None, ge=0, le=100_000)
     tg_vip_duration_days: int | None = Field(default=None, ge=1, le=365)
     tg_referral_enabled: bool | None = None
@@ -1051,6 +1053,19 @@ async def telegram_overview() -> dict[str, Any]:
         }
 
     return await asyncio.to_thread(_build)
+
+
+@app.get("/api/country")
+async def country_profile() -> dict[str, Any]:
+    return {
+        "code": COUNTRY.code,
+        "name": COUNTRY.name,
+        "currency": LOCAL_CURRENCY,
+        "installments_label": COUNTRY.installments_label,
+        "installments_short": COUNTRY.installments_short,
+        "brand_name": COUNTRY.brand_name,
+        "ml_site": COUNTRY.ml_site,
+    }
 
 
 @app.get("/api/telegram/users")

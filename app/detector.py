@@ -12,6 +12,7 @@ from .analytics import classify_error_forensics, classify_liquidity
 from .market import ACCESSORY_WORDS, build_signature
 from .models import AlertCandidate, ProductSnapshot
 from .stores_catalog import DEFAULT_ACCESSORY_KEYWORDS, DEFAULT_NOISE_KEYWORDS, get_store_fulfillment_tier
+from .country import COUNTRY, money
 
 # Ultra-conservative ARS floors ONLY for unmistakable missing-zero mistakes (e.g. $1.500 TV or $9.999 PS5)
 _HIGH_TICKET_FLOORS: list[tuple[str, float, float, str]] = [
@@ -24,6 +25,7 @@ _HIGH_TICKET_FLOORS: list[tuple[str, float, float, str]] = [
     ("synth", 25000.0, 650000.0, "Sintetizador"),
     ("drum_machine", 25000.0, 650000.0, "Máquina de Ritmo / Sampler"),
 ]
+_HIGH_TICKET_FLOORS = [(c, money(f), money(r), lbl) for c, f, r, lbl in _HIGH_TICKET_FLOORS]
 
 _LARGE_TV_RE = re.compile(r"\b(43|50|55|58|60|65|70|75|77|83|85|98)\b")
 _FLAGSHIP_PHONE_RE = re.compile(
@@ -182,8 +184,8 @@ def _check_digit_error(
     if sig.is_accessory:
         return None
 
-    if sig.product_class == "phone" and _FLAGSHIP_PHONE_RE.search(title_norm) and snap.price < 25000.0:
-        ref = snap.list_price if (snap.list_price and snap.list_price > snap.price * 2) else 650000.0
+    if sig.product_class == "phone" and _FLAGSHIP_PHONE_RE.search(title_norm) and snap.price < money(25000.0):
+        ref = snap.list_price if (snap.list_price and snap.list_price > snap.price * 2) else money(650000.0)
         drop = round((1.0 - snap.price / ref) * 100.0, 1)
         return _make_candidate(
             snap,
@@ -345,7 +347,7 @@ def _is_spike_reversion(
 def _is_placeholder_reference(reference_price: float, current_price: float) -> bool:
     if is_placeholder_price(reference_price):
         return True
-    if reference_price >= 15_000_000.0 and current_price < 2_500_000.0:
+    if reference_price >= money(15_000_000.0) and current_price < money(2_500_000.0):
         return True
     return False
 
@@ -384,12 +386,12 @@ def evaluate_snapshot(
             target_desc = ""
             if max_price is not None and float(max_price) > 0:
                 effective_max_ars = float(max_price)
-                target_desc = f"${effective_max_ars:,.0f}".replace(",", ".")
+                target_desc = f"${effective_max_ars:,.0f}".replace(",", COUNTRY.thousands_sep)
             if max_price_usd is not None and float(max_price_usd) > 0 and usd_rate > 0:
                 usd_cap_ars = round(float(max_price_usd) * usd_rate, 2)
                 if effective_max_ars is None or usd_cap_ars < effective_max_ars:
                     effective_max_ars = usd_cap_ars
-                    target_desc = f"US$ {float(max_price_usd):,.0f} (${usd_cap_ars:,.0f})".replace(",", ".")
+                    target_desc = f"US$ {float(max_price_usd):,.0f} (${usd_cap_ars:,.0f})".replace(",", COUNTRY.thousands_sep)
 
             if effective_max_ars is not None and snap.price <= effective_max_ars:
                 ref = effective_max_ars
@@ -453,7 +455,7 @@ def evaluate_snapshot(
     # 3. Historical Drop / Possible Pricing Error
     hist_threshold = float(settings.get("historical_drop_pct", 55.0))
     bug_threshold = float(settings.get("bug_drop_pct", 65.0))
-    min_ref_price = float(settings.get("min_reference_price_ars", 200000.0))
+    min_ref_price = float(settings.get("min_reference_price_ars", money(200000.0)))
 
     if prev_record is not None:
         was_in_stock = bool(prev_record.get("in_stock", 1))
@@ -531,7 +533,7 @@ def evaluate_snapshot(
         return candidates
 
     list_threshold = float(settings.get("list_discount_pct", 80.0))
-    min_list_price = max(min_ref_price, float(settings.get("list_discount_min_list_price", 250000.0)))
+    min_list_price = max(min_ref_price, float(settings.get("list_discount_min_list_price", money(250000.0))))
     official_only = bool(settings.get("list_discount_official_only", True))
 
     if (

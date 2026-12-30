@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from .country import COUNTRY, LOCAL_CURRENCY
 from .adapters.base import sanitize_http_url
 from .notifier import format_currency, is_valid_telegram_token, redact_secrets
 from .telegram_broadcast import is_valid_telegram_channel_id
@@ -29,8 +30,8 @@ def _format_date_ar(iso_str: str | None) -> str:
         dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        ar = dt.astimezone(timezone(timedelta(hours=-3)))
-        return ar.strftime("%d/%m/%Y %H:%M")
+        local = dt.astimezone(COUNTRY.tz)
+        return local.strftime("%d/%m/%Y %H:%M")
     except ValueError:
         return str(iso_str)[:16]
 
@@ -206,7 +207,7 @@ class SubscriptionService:
             lines = [
                 f"<b>Acceso VIP activo en {html.escape(brand)}</b>",
                 "",
-                f"Tu suscripción está vigente hasta el <b>{html.escape(exp_fmt)}</b> (hora Argentina).",
+                f"Tu suscripción está vigente hasta el <b>{html.escape(exp_fmt)}</b> ({COUNTRY.tz_label}).",
             ]
             markup: dict[str, Any] | None = None
             if invite_link:
@@ -308,7 +309,7 @@ class SubscriptionService:
                 {
                     "title": f"{brand} ({days} días)",
                     "quantity": 1,
-                    "currency_id": "ARS",
+                    "currency_id": LOCAL_CURRENCY,
                     "unit_price": round(price_ars, 2),
                 }
             ],
@@ -377,7 +378,7 @@ class SubscriptionService:
                 continue
             if str(pmt.get("status") or "").lower() != "approved":
                 continue
-            if str(pmt.get("currency_id") or "").upper() != "ARS":
+            if str(pmt.get("currency_id") or "").upper() != LOCAL_CURRENCY:
                 continue
             amount = float(pmt.get("transaction_amount") or 0.0)
             if amount < min_expected:
@@ -398,7 +399,7 @@ class SubscriptionService:
                 payment_provider="mercadopago",
                 payment_ref=payment_id,
                 amount_paid=amount,
-                currency="ARS",
+                currency=LOCAL_CURRENCY,
                 username=username,
                 notes=f"MP auto {ext_ref}",
                 raw_meta={"external_reference": ext_ref, "status": pmt.get("status")},
@@ -413,7 +414,7 @@ class SubscriptionService:
         horizon_iso = (now_dt + timedelta(hours=48)).isoformat(timespec="seconds")
         token = str(settings.get("telegram_bot_token") or "").strip()
         price_ars = float(settings.get("tg_vip_price_ars") or 9900)
-        currency = str(settings.get("broadcast_currency") or "ARS").upper()
+        currency = str(settings.get("broadcast_currency") or LOCAL_CURRENCY).upper()
 
         warned = 0
         expiring = await asyncio.to_thread(self.db.list_expiring_subscribers, horizon_iso, now_iso)
@@ -429,7 +430,7 @@ class SubscriptionService:
                     uid,
                     (
                         "<b>Tu acceso VIP vence pronto</b>\n\n"
-                        f"Fecha de vencimiento: {html.escape(exp_txt)} (hora Argentina).\n"
+                        f"Fecha de vencimiento: {html.escape(exp_txt)} ({COUNTRY.tz_label}).\n"
                         "Si renovás ahora, los días nuevos se suman sobre tu fecha actual."
                     ),
                     reply_markup=markup,

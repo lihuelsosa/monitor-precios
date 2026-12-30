@@ -8,24 +8,31 @@ from typing import Any
 
 import httpx
 
+from .country import COUNTRY, LOCAL_CURRENCY
+
 logger = logging.getLogger("monitor-precios.fx")
 
 
 class FxService:
-    """Fetches and caches live Argentine USD exchange rates from DolarAPI."""
+    """Live USD rates: AR multi-rate from DolarAPI; other countries a single market rate from open.er-api.com."""
 
     API_URL = "https://dolarapi.com/v1/dolares"
+    OPEN_ER_URL = "https://open.er-api.com/v6/latest/USD"
     TTL_SECONDS = 1800  # 30 minutes
-    MIN_RATE = 300.0
-    MAX_RATE = 20_000.0
+    MIN_RATE = COUNTRY.usd_rate_min
+    MAX_RATE = COUNTRY.usd_rate_max
 
     def __init__(self) -> None:
-        self._rates: dict[str, float] = {
-            "oficial": 1650.0,
-            "blue": 1680.0,
-            "bolsa": 1665.0,
-            "tarjeta": 2150.0,
-        }
+        if COUNTRY.fx_provider == "dolarapi":
+            self._rates: dict[str, float] = {
+                "oficial": 1650.0,
+                "blue": 1680.0,
+                "bolsa": 1665.0,
+                "tarjeta": 2150.0,
+            }
+        else:
+            r0 = COUNTRY.usd_rate_default
+            self._rates = {"oficial": r0, "blue": r0, "bolsa": r0, "tarjeta": r0}
         self._fetched_at: float = 0.0
         self._updated_iso: str | None = None
 
@@ -67,6 +74,8 @@ class FxService:
         now = time.monotonic()
         if not force and self._fetched_at and (now - self._fetched_at) < self.TTL_SECONDS:
             return self.get_snapshot()
+        if COUNTRY.fx_provider == "open_er_api":
+            return await self._refresh_single_rate(client, now)
         try:
             resp = await client.get(self.API_URL, timeout=8.0)
             if resp.status_code != 200:
@@ -103,11 +112,30 @@ class FxService:
             logger.warning("FX refresh failed: %s", exc)
         return self.get_snapshot()
 
+    async def _refresh_single_rate(self, client: httpx.AsyncClient, now: float) -> dict[str, Any]:
+        try:
+            resp = await client.get(self.OPEN_ER_URL, timeout=8.0)
+            if resp.status_code != 200:
+                logger.warning("FX refresh HTTP %s from %s", resp.status_code, self.OPEN_ER_URL)
+                return self.get_snapshot()
+            data = resp.json()
+            val = float(((data or {}).get("rates") or {}).get(LOCAL_CURRENCY) or 0.0)
+            if not (math.isfinite(val) and self.MIN_RATE <= val <= self.MAX_RATE):
+                logger.warning("Ignoring out-of-bounds USD/%s rate: %r", LOCAL_CURRENCY, val)
+                return self.get_snapshot()
+            for k in ("oficial", "blue", "bolsa", "tarjeta"):
+                self._rates[k] = val
+            self._fetched_at = now
+            self._updated_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        except Exception as exc:
+            logger.warning("FX refresh failed: %s", exc)
+        return self.get_snapshot()
+
     def get_rate(self, kind: str = "bolsa") -> float:
         k = (kind or "bolsa").lower()
         if k == "mep":
             k = "bolsa"
-        return float(self._rates.get(k) or self._rates.get("bolsa") or self._rates.get("blue") or 1650.0)
+        return float(self._rates.get(k) or self._rates.get("bolsa") or self._rates.get("blue") or COUNTRY.usd_rate_default)
 
     def to_usd(self, ars_amount: float, kind: str = "bolsa") -> float:
         rate = self.get_rate(kind)

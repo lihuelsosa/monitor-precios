@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..country import COUNTRY, LOCAL_CURRENCY
 from ..models import ProductSnapshot
 from .base import (
     DEFAULT_HEADERS,
@@ -203,7 +204,7 @@ class MagentoGqlAdapter(StoreAdapter):
             title=title,
             price=price,
             list_price=list_price,
-            currency="ARS",
+            currency=LOCAL_CURRENCY,
             in_stock=in_stock,
             stock_qty=0 if not in_stock else None,
             url=prod_url,

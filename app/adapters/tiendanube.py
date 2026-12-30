@@ -10,6 +10,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 
+from ..country import COUNTRY, LOCAL_CURRENCY
 from ..models import ProductSnapshot
 from .base import (
     DEFAULT_HEADERS,
@@ -268,7 +269,7 @@ class TiendanubeAdapter(StoreAdapter):
             title=title,
             price=price,
             list_price=list_price,
-            currency="ARS",
+            currency=LOCAL_CURRENCY,
             in_stock=in_stock,
             stock_qty=stock_qty,
             url=url,
@@ -492,7 +493,7 @@ class TiendanubeAdapter(StoreAdapter):
             title=title,
             price=price,
             list_price=list_price,
-            currency="ARS",
+            currency=LOCAL_CURRENCY,
             in_stock=in_stock,
             stock_qty=stock_qty,
             url=_normalize_url(raw_url, self.cfg["base_url"]),

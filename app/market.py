@@ -12,6 +12,7 @@ from typing import Any
 from .analytics import compute_csi_present_value
 from .models import AlertCandidate
 from .stores_catalog import get_store_fulfillment_tier
+from .country import COUNTRY, LOCAL_CURRENCY, money
 
 KNOWN_BRANDS: tuple[str, ...] = (
     "samsung", "motorola", "apple", "xiaomi", "redmi", "poco", "realme", "oppo", "honor",
@@ -1761,7 +1762,7 @@ def build_market_index(all_products: list[dict[str, Any]]) -> MarketIndex:
         price = float(p.get("current_price") or 0.0)
         if not math.isfinite(price) or price <= 0 or price >= 48_000_000:
             continue
-        if (str(p.get("currency") or "ARS")).upper() != "ARS":
+        if (str(p.get("currency") or LOCAL_CURRENCY)).upper() != LOCAL_CURRENCY:
             continue
         sig = build_signature(p["title"], p.get("brand", ""), p.get("category", ""))
         if sig.is_accessory:
@@ -1988,7 +1989,7 @@ def detect_market_outliers(
 
     outlier_pct = float(settings.get("market_outlier_pct", 55.0))
     high_fulfillment_pct = float(settings.get("high_fulfillment_outlier_pct", 45.0))
-    min_ref = float(settings.get("min_reference_price_ars", 200000.0))
+    min_ref = float(settings.get("min_reference_price_ars", money(200000.0)))
     idx = market_index if market_index is not None else build_market_index(all_products)
 
     candidates: list[AlertCandidate] = []
@@ -2059,7 +2060,7 @@ def compute_market_opportunities(
     all_products: list[dict[str, Any]],
     *,
     min_savings_pct: float = 25.0,
-    min_market_median: float = 200000.0,
+    min_market_median: float = money(200000.0),
     csi_monthly_rate_pct: float = 2.5,
     limit: int = 80,
     market_index: MarketIndex | None = None,
@@ -2138,7 +2139,7 @@ def compute_csi_effective_deals(
     csi_monthly_rate_pct: float = 2.5,
     min_csi: int = 6,
     min_effective_savings_pct: float = 18.0,
-    min_market_median: float = 200000.0,
+    min_market_median: float = money(200000.0),
     limit: int = 60,
     market_index: MarketIndex | None = None,
 ) -> list[dict[str, Any]]:
@@ -2234,7 +2235,7 @@ def detect_csi_effective_outliers(
         if ftier == "baja" or not d.get("is_official_seller", True):
             continue
         match_note = " (EAN exacto)" if d["match_kind"] == "ean" else ""
-        eff_str = f"${d['effective_price']:,.0f}".replace(",", ".")
+        eff_str = f"${d['effective_price']:,.0f}".replace(",", COUNTRY.thousands_sep)
         candidates.append(
             AlertCandidate(
                 product_key=d["product_key"],
@@ -2417,7 +2418,7 @@ def compute_spec_benchmarks(
     *,
     outlier_ratio: float = 0.40,
     min_group_size: int = 4,
-    min_p10_ars: float = 280000.0,
+    min_p10_ars: float = money(280000.0),
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Compute live official-retailer p10/median benchmarks and tripwires across strict spec tiers."""
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2427,7 +2428,7 @@ def compute_spec_benchmarks(
         price = float(p.get("current_price") or 0.0)
         if not math.isfinite(price) or price <= 0 or price >= 48_000_000:
             continue
-        if (str(p.get("currency") or "ARS")).upper() != "ARS":
+        if (str(p.get("currency") or LOCAL_CURRENCY)).upper() != LOCAL_CURRENCY:
             continue
         tier = classify_strict_spec_tier(p["title"], p.get("brand", ""), p.get("category", ""))
         if tier:
@@ -2490,7 +2491,7 @@ def detect_spec_tier_outliers(
 ) -> tuple[list[AlertCandidate], list[dict[str, Any]]]:
     """Detect brand-new or exclusive SKUs priced <= 40% of live leave-one-retailer-out p10 of their spec tier."""
     ratio = float(settings.get("spec_outlier_ratio", 0.40))
-    min_ref = max(250000.0, float(settings.get("min_reference_price_ars", 200000.0)))
+    min_ref = max(money(250000.0), float(settings.get("min_reference_price_ars", money(200000.0))))
     benchmarks, valid_groups = compute_spec_benchmarks(
         all_products, outlier_ratio=ratio, min_group_size=4, min_p10_ars=min_ref
     )
@@ -2541,7 +2542,7 @@ def detect_spec_tier_outliers(
                         drop_pct=drop_vs_med,
                         reason=(
                             f"Error fuera de escala en {tier}: {drop_vs_p10:.0f}% debajo del piso real "
-                            f"de mercado (${p10:,.0f}".replace(",", ".") + f", {bm['count']} modelos)"
+                            f"de mercado (${p10:,.0f}".replace(",", COUNTRY.thousands_sep) + f", {bm['count']} modelos)"
                         ),
                         score=score,
                         max_csi=int(p.get("max_csi") or 0),

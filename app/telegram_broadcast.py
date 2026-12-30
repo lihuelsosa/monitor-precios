@@ -11,6 +11,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
+from .country import COUNTRY, LOCAL_CURRENCY
 from .adapters.base import sanitize_http_url
 from .notifier import (
     format_currency,
@@ -35,7 +36,7 @@ _ALERT_KIND_LABELS: dict[str, str] = {
     "digit_error": "POSIBLE FALTA DE CEROS",
     "price_error": "POSIBLE ERROR DE PRECIO",
     "market_outlier": "ANOMALÍA DE MERCADO",
-    "csi_deal": "CUOTAS SIN INTERÉS GANADORAS",
+    "csi_deal": COUNTRY.installments_label.upper() + " GANADORES" if COUNTRY.code == "MX" else "CUOTAS SIN INTERÉS GANADORAS",
     "historical_drop": "CAÍDA HISTÓRICA FUERTE",
     "list_discount": "DESCUENTO EXTREMO",
     "watchlist_hit": "OBJETIVO ALCANZADO",
@@ -138,7 +139,7 @@ def format_channel_post(
 ) -> tuple[str, dict[str, Any]]:
     """Build clean Telegram HTML post and inline keyboard without decorative slop separators."""
     kind = str(channel_kind or "vip").strip().lower()
-    currency = str(settings.get("broadcast_currency") or "ARS").strip().upper()
+    currency = str(settings.get("broadcast_currency") or LOCAL_CURRENCY).strip().upper()
     alert_type = str(alert.get("alert_type") or "")
     label = _ALERT_KIND_LABELS.get(alert_type, "OPORTUNIDAD DE PRECIO")
     prefix = "[PRUEBA] " if is_test else ""
@@ -178,7 +179,7 @@ def format_channel_post(
     csi_n = int(alert.get("max_csi") or 0)
     csi_v = float(alert.get("csi_value") or 0.0)
     if csi_n >= 2 and csi_v > 0:
-        lines.append(f"Financiación: {csi_n} cuotas sin interés de {html.escape(format_currency(csi_v, currency))}")
+        lines.append(f"Financiación: {csi_n} {COUNTRY.installments_label} de {html.escape(format_currency(csi_v, currency))}")
 
     if kind == "vip":
         ftier = str(alert.get("fulfillment_tier") or "")
