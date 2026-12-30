@@ -19,7 +19,9 @@ HIGH_LIQUIDITY_RE = re.compile(
     r"g-?shock|seiko\s*(?:5|prospex|presage)|tissot\s*prx|hamilton\s*khaki|lego\s*(?:technic|star\s*wars|icons|speed\s*champions|ideas)|"
     r"tromen\s*(?:malbec|cabernet|gaucha|duomo|angus)|kamado|erasmo|xiaomi\s*(?:scooter|watch|pad|redmi\s*note)|"
     r"air\s*force\s*1|air\s*max|ultraboost|pegasus|nimbus|kayano|kitchenaid\s*artisan|delonghi\s*(?:dedica|magnifica|dinamica)|"
-    r"johnnie\s*walker\s*(?:black|green|gold|blue)|macallan|chivas\s*(?:18|21)|michelin|pirelli|bridgestone)\b",
+    r"johnnie\s*walker\s*(?:black|green|gold|blue)|macallan|chivas\s*(?:18|21)|michelin|pirelli|bridgestone|"
+    r"dior|chanel|carolina\s*herrera|paco\s*rabanne|giorgio\s*armani|yves\s*saint\s*laurent|ysl|lancome|"
+    r"versace|jean\s*paul\s*gaultier|la\s*roche|cerave|simmons|la\s*cardeuse|levi'?s|royal\s*canin|pro\s*plan)\b",
     re.I,
 )
 _ACCESSORY_HEAD_RE = re.compile(
@@ -41,7 +43,8 @@ MEDIUM_LIQUIDITY_RE = re.compile(
     r"impresora\s*3d|lego|g-?shock|casio|seiko|tissot|citizen|bulova|parrilla|fogonero|tromen|tramontina|"
     r"silla\s*ergon|silla\s*gamer|proyector|tocadiscos|godox|monopatin\s*electrico|scooter\s*electrico|ray-?ban|oakley|"
     r"zapatilla|nike|adidas|asics|under\s*armour|puma|fila|new\s*balance|salomon|vans|converse|quiksilver|termo\s*stanley|"
-    r"cafetera\s*express|nespresso|oster|aspiradora\s*robot|roborock|roomba|neumatico|cubierta|goodyear|firestone|whisky|whiskey)\b",
+    r"cafetera\s*express|nespresso|oster|aspiradora\s*robot|roborock|roomba|neumatico|cubierta|goodyear|firestone|whisky|whiskey|"
+    r"topper|rip\s*curl|kosiuko|paruolo|sarkany|arredo|givenchy|calvin\s*klein|hugo\s*boss|colchon|sommier|vitalcan|eukanuba)\b",
     re.I,
 )
 

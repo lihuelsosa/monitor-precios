@@ -392,7 +392,7 @@ class PriceMonitorService:
                             usd_rate = self.fx.get_rate(settings.get("usd_rate_source", "bolsa"))
                             await self._scan_url_watch_rules(client, settings, watch_rules, usd_rate)
 
-                            sem = asyncio.Semaphore(6)
+                            sem = asyncio.Semaphore(8)
 
                             async def fast_one(sid: str) -> bool:
                                 async with sem:
@@ -840,7 +840,7 @@ class PriceMonitorService:
                 self.db.save_kv_internal("_fx_rates_cache", self.fx.export_rates())
                 usd_rate = self.fx.get_rate(settings.get("usd_rate_source", "bolsa"))
 
-                sem = asyncio.Semaphore(6)
+                sem = asyncio.Semaphore(8)
 
                 async def run_one(sid: str) -> dict[str, Any]:
                     async with sem:

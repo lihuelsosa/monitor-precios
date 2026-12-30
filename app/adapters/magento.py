@@ -119,6 +119,7 @@ class MagentoGqlAdapter(StoreAdapter):
     def __init__(self, store_cfg: dict[str, Any]) -> None:
         super().__init__(store_cfg)
         self._supports_price_sort: bool = bool(store_cfg.get("supports_price_sort", True))
+        self._omit_stock_status: bool = bool(store_cfg.get("omit_stock_status", False))
 
     def _build_product_url(self, url_key: str) -> str:
         base = self.cfg["base_url"].rstrip("/")
@@ -158,8 +159,11 @@ class MagentoGqlAdapter(StoreAdapter):
             pass
         list_price = normalize_list_price(price, reg_val if reg_val > 0 else None)
 
-        stock_status = str(item.get("stock_status") or "").upper()
-        in_stock = stock_status == "IN_STOCK"
+        if self._omit_stock_status:
+            in_stock = True
+        else:
+            stock_status = str(item.get("stock_status") or "").upper()
+            in_stock = stock_status == "IN_STOCK"
 
         # For ConfigurableProduct details (variants loaded), verify an IN_STOCK variant actually has the min price
         if item.get("__typename") == "ConfigurableProduct" and isinstance(item.get("variants"), list):
@@ -263,28 +267,23 @@ class MagentoGqlAdapter(StoreAdapter):
                     use_sort = self._supports_price_sort and bool(sort_obj)
                     if cat_id is not None:
                         if use_sort:
-                            payload = {
-                                "query": _CAT_PRODUCTS_QUERY,
-                                "variables": {"cat": str(cat_id), "page": page_num, "size": page_size, "sort": sort_obj},
-                            }
+                            q_str = _CAT_PRODUCTS_QUERY
+                            vars_d: dict[str, Any] = {"cat": str(cat_id), "page": page_num, "size": page_size, "sort": sort_obj}
                         else:
-                            payload = {
-                                "query": _CAT_PRODUCTS_QUERY_NOSORT,
-                                "variables": {"cat": str(cat_id), "page": page_num, "size": page_size},
-                            }
+                            q_str = _CAT_PRODUCTS_QUERY_NOSORT
+                            vars_d = {"cat": str(cat_id), "page": page_num, "size": page_size}
                     elif search_q:
                         if use_sort:
-                            payload = {
-                                "query": _SEARCH_PRODUCTS_QUERY,
-                                "variables": {"search": str(search_q), "page": page_num, "size": page_size, "sort": sort_obj},
-                            }
+                            q_str = _SEARCH_PRODUCTS_QUERY
+                            vars_d = {"search": str(search_q), "page": page_num, "size": page_size, "sort": sort_obj}
                         else:
-                            payload = {
-                                "query": _SEARCH_PRODUCTS_QUERY_NOSORT,
-                                "variables": {"search": str(search_q), "page": page_num, "size": page_size},
-                            }
+                            q_str = _SEARCH_PRODUCTS_QUERY_NOSORT
+                            vars_d = {"search": str(search_q), "page": page_num, "size": page_size}
                     else:
                         break
+                    if self._omit_stock_status:
+                        q_str = q_str.replace("stock_status\n", "")
+                    payload = {"query": q_str, "variables": vars_d}
 
                     try:
                         resp = await polite_request(client, "POST", gql_url, headers=headers, json=payload, timeout=18.0)

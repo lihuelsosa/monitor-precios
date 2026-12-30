@@ -121,14 +121,47 @@ _GROUP_KEYWORDS: dict[str, list[str]] = {
         "bicicleta", "monopatin electrico", "monopatín eléctrico", "scooter", "ninebot",
         "segway", "termo stanley", "quencher", "conservadora", "camping", "carpa",
     ],
+    "perfume": [
+        "perfume", "eau de parfum", "eau de toilette", "edp", "edt", "fragancia",
+        "dior", "chanel", "carolina herrera", "paco rabanne", "rabanne", "armani",
+        "saint laurent", "ysl", "lancome", "lancôme", "versace", "jean paul gaultier",
+        "givenchy", "gucci", "calvin klein", "hugo boss", "la roche", "cerave",
+        "dermocosmetica", "dermocosmética", "crema facial", "serum", "maquillaje",
+    ],
+    "mattress": [
+        "colchon", "colchón", "sommier", "box con cajones", "respaldo", "simmons",
+        "la cardeuse", "cardeuse", "king size", "queen size",
+    ],
+    "home_decor": [
+        "acolchado", "sabana", "sábana", "juego de sabanas", "toalla", "toallon",
+        "toallón", "cortina", "vajilla", "cuchillo", "olla", "sarten", "sartén",
+        "bateria de cocina", "pintura", "latex", "látex", "griferia", "grifería",
+        "bacha", "ceramico", "cerámico", "porcelanato", "canasto", "organizador",
+    ],
+    "fashion": [
+        "campera", "jean", "pantalon", "pantalón", "camisa", "remera", "buzo",
+        "sweater", "vestido", "falda", "bota", "sandalia", "cartera", "billetera",
+        "bikini", "bermuda", "chomba", "tapado", "saquito", "blusa", "levi's", "levis",
+        "kosiuko", "paruolo", "sarkany", "tucci", "macowens", "rip curl", "legacy", "equus",
+    ],
+    "pets": [
+        "alimento para perro", "alimento para gato", "perro adulto", "gato adulto",
+        "royal canin", "pro plan", "excellent", "vitalcan", "eukanuba", "sieger",
+        "piedritas", "rascador", "transportadora", "pipeta", "antiparasitario",
+    ],
+    "books": [
+        "libro", "novela", "edicion", "edición", "editorial", "tapa blanda", "tapa dura",
+        "diccionario", "atlas", "agenda 202", "cuaderno", "cambridge", "oxford", "student's book",
+    ],
 }
 
 # Pre-ordered lookup for fast materialized category_group classification
 _GROUP_ORDER: tuple[str, ...] = (
     "drum_machine", "synth", "midi_studio", "pedal", "printer3d", "lego", "grill",
-    "chair", "tools", "tire", "spirits", "watch", "camera", "shoes", "coffee",
-    "outdoor", "console", "gpu", "cpu", "notebook", "phone", "tablet", "tv",
-    "monitor", "audio", "electro",
+    "chair", "tools", "tire", "spirits", "watch", "camera", "perfume", "mattress",
+    "pets", "books", "shoes", "fashion", "home_decor", "coffee", "outdoor",
+    "console", "gpu", "cpu", "notebook", "phone", "tablet", "tv", "monitor",
+    "audio", "electro",
 )
 
 
