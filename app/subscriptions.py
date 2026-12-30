@@ -40,12 +40,14 @@ class SubscriptionService:
 
     MP_POLL_INTERVAL_SEC = 60.0
     EXPIRY_SWEEP_INTERVAL_SEC = 900.0
+    MILESTONE_CHECK_INTERVAL_SEC = 3600.0
 
     def __init__(self, db: Database) -> None:
         self.db = db
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._last_expiry_sweep: float = 0.0
+        self._last_milestone_check: float = 0.0
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -452,6 +454,57 @@ class SubscriptionService:
 
         return {"warned": warned, "expired": expired_count}
 
+    async def check_channel_milestones(
+        self, client: httpx.AsyncClient, settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        token = str(settings.get("telegram_bot_token") or "").strip()
+        owner_chat = str(settings.get("telegram_chat_id") or "").strip()
+        free_channel = str(settings.get("tg_free_channel_id") or "").strip()
+        if not (
+            is_valid_telegram_token(token)
+            and owner_chat
+            and is_valid_telegram_channel_id(free_channel)
+        ):
+            return {"ok": False, "reason": "not_configured"}
+
+        try:
+            resp = await client.get(
+                f"https://api.telegram.org/bot{token}/getChatMemberCount",
+                params={"chat_id": free_channel},
+                timeout=12.0,
+                follow_redirects=False,
+            )
+            data = resp.json()
+            if resp.status_code != 200 or not data.get("ok"):
+                return {"ok": False, "reason": redact_secrets(f"http {resp.status_code}")}
+            count = int(data.get("result") or 0)
+        except Exception as exc:
+            logger.warning("getChatMemberCount failed: %s", redact_secrets(type(exc).__name__))
+            return {"ok": False, "reason": type(exc).__name__}
+
+        notified_raw = await asyncio.to_thread(self.db.load_kv_internal, "_free_channel_milestones")
+        notified: dict[str, Any] = dict(notified_raw) if isinstance(notified_raw, dict) else {}
+        notified_100 = False
+
+        if count >= 100 and "100" not in notified:
+            msg = (
+                f"<b>Hito alcanzado: {count} suscriptores en {html.escape(free_channel)}</b>\n\n"
+                "Recordatorio pendiente:\n"
+                "1. Completar la verificación KYC en Whop para habilitar retiros en USD: "
+                "https://whop.com/dashboard/biz_AI3nV4TNuKVBJK/settings/verifications/\n"
+                "2. Volver a enviar el canal a TelegramChannels.me (https://telegramchannels.me/cp/media/create) "
+                "y tlgrm.eu (https://tlgrm.eu/channels), ahora que supera el mínimo de 100 miembros."
+            )
+            if await self.send_dm(client, token, owner_chat, msg):
+                notified["100"] = {
+                    "count": count,
+                    "notified_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+                await asyncio.to_thread(self.db.save_kv_internal, "_free_channel_milestones", notified)
+                notified_100 = True
+
+        return {"ok": True, "count": count, "notified_100": notified_100}
+
     async def _worker_loop(self) -> None:
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
             while not self._stop.is_set():
@@ -466,6 +519,12 @@ class SubscriptionService:
                     ):
                         self._last_expiry_sweep = now_m
                         await self.run_expiry_sweep(client, settings)
+                    if (
+                        is_valid_telegram_token(str(settings.get("telegram_bot_token") or ""))
+                        and (self._last_milestone_check == 0.0 or now_m - self._last_milestone_check >= self.MILESTONE_CHECK_INTERVAL_SEC)
+                    ):
+                        self._last_milestone_check = now_m
+                        await self.check_channel_milestones(client, settings)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

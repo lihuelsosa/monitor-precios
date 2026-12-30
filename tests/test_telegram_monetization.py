@@ -279,6 +279,40 @@ class TelegramMonetizationTests(unittest.TestCase):
         self.assertTrue(any(u.endswith("/unbanChatMember") for u in called_urls))
         self.assertEqual(self.db.get_subscriber("111222333")["status"], "expired")
 
+    def test_channel_milestone_100_notifies_owner_once(self) -> None:
+        member_counts = iter([42, 100, 105])
+        sent_texts: list[str] = []
+
+        async def _fake_get(url: str, **_kwargs):
+            return _FakeResp(200, {"ok": True, "result": next(member_counts)})
+
+        async def _fake_post(url: str, json: dict | None = None, **_kwargs):
+            if url.endswith("/sendMessage") and json:
+                sent_texts.append(str(json.get("text") or ""))
+            return _FakeResp(200, {"ok": True, "result": {"message_id": 10}})
+
+        fake_client = AsyncMock()
+        fake_client.get.side_effect = _fake_get
+        fake_client.post.side_effect = _fake_post
+
+        r1 = asyncio.run(self.subs.check_channel_milestones(fake_client, self.base_settings))
+        self.assertEqual(r1["count"], 42)
+        self.assertFalse(r1["notified_100"])
+        self.assertEqual(len(sent_texts), 0)
+
+        r2 = asyncio.run(self.subs.check_channel_milestones(fake_client, self.base_settings))
+        self.assertEqual(r2["count"], 100)
+        self.assertTrue(r2["notified_100"])
+        self.assertEqual(len(sent_texts), 1)
+        self.assertIn("Whop", sent_texts[0])
+        self.assertIn("telegramchannels.me", sent_texts[0])
+        self.assertIn("tlgrm.eu", sent_texts[0])
+
+        r3 = asyncio.run(self.subs.check_channel_milestones(fake_client, self.base_settings))
+        self.assertEqual(r3["count"], 105)
+        self.assertFalse(r3["notified_100"])
+        self.assertEqual(len(sent_texts), 1)
+
     def test_mp_polling_filters_unrelated_payments_and_dedups(self) -> None:
         self.assertIsNotNone(MP_VIP_REF_RE.match("mpvip:555666777:1767000000"))
         self.assertIsNone(MP_VIP_REF_RE.match("lihuelcases:order-123"))
