@@ -7,6 +7,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
@@ -54,8 +55,22 @@ def is_valid_telegram_channel_id(raw: str) -> bool:
     return bool(_CHANNEL_NUM_RE.match(s) or _CHANNEL_USER_RE.match(s))
 
 
+def _encode_telegram_url(raw_url: str) -> str:
+    """Validate and percent-encode non-ASCII chars (e.g. curved quotes in Frávega slugs) for Telegram inline buttons."""
+    clean = sanitize_http_url(str(raw_url or ""), reject_private=True)
+    if not clean:
+        return ""
+    try:
+        parsed = urlsplit(clean)
+        path = quote(parsed.path, safe="/:@!$&'()*+,;=-._~%")
+        query = quote(parsed.query, safe="=&:@!$'()*+,;/?-._~%")
+        return urlunsplit((parsed.scheme, parsed.netloc, path, query, parsed.fragment))
+    except ValueError:
+        return clean
+
+
 def _resolve_vip_cta_url(settings: dict[str, Any]) -> str:
-    explicit = sanitize_http_url(str(settings.get("tg_vip_cta_url") or "").strip(), reject_private=True)
+    explicit = _encode_telegram_url(str(settings.get("tg_vip_cta_url") or "").strip())
     if explicit and explicit.startswith("https://"):
         return explicit
     bot_user = str(settings.get("tg_bot_username") or "").strip().lstrip("@")
@@ -188,8 +203,8 @@ def format_channel_post(
 
     text = truncate_lines_safe("\n".join(lines), 3800)
 
-    safe_url = sanitize_http_url(str(alert.get("url") or ""), reject_private=True)
-    safe_cart = sanitize_http_url(str(alert.get("cart_url") or ""), reject_private=True)
+    safe_url = _encode_telegram_url(str(alert.get("url") or ""))
+    safe_cart = _encode_telegram_url(str(alert.get("cart_url") or ""))
     keyboard_rows: list[list[dict[str, str]]] = []
     if kind == "vip":
         action_row: list[dict[str, str]] = []
@@ -472,25 +487,66 @@ class TelegramBroadcaster:
         if not is_valid_telegram_channel_id(chat_id):
             return {"ok": False, "error": f"ID de canal {kind} inválido"}
 
-        sample_alert = {
-            "id": 0,
-            "store_name": "Frávega",
-            "title": "Smart TV 55\" 4K QLED (Vista previa del canal)",
-            "url": "https://www.fravega.com/",
-            "cart_url": "https://www.fravega.com/",
-            "image_url": "",
-            "alert_type": "price_error",
-            "score": 94,
-            "price": 249999.0,
-            "reference_price": 899999.0,
-            "drop_pct": 72.2,
-            "margin_ars": 650000.0,
-            "max_csi": 12,
-            "csi_value": 20833.0,
-            "fulfillment_tier": "alta",
-            "liquidity": "alta",
-            "reason": "Mensaje de prueba desde el panel local",
-        }
+        sample_alert: dict[str, Any] | None = None
+        try:
+            recent = await asyncio.to_thread(self.db.list_alerts, limit=1)
+            for cand in recent:
+                if sanitize_http_url(str(cand.get("url") or ""), reject_private=True):
+                    sample_alert = dict(cand)
+                    break
+        except Exception:
+            sample_alert = None
+
+        if sample_alert is None:
+            try:
+                prods = await asyncio.to_thread(self.db.list_products, only_in_stock=True, limit=1)
+                items = prods.get("items") or []
+                if items and sanitize_http_url(str(items[0].get("url") or ""), reject_private=True):
+                    p = items[0]
+                    price = float(p.get("current_price") or 0.0)
+                    ref = float(p.get("median_price") or p.get("list_price") or price)
+                    sample_alert = {
+                        "id": 0,
+                        "store_name": p.get("store_name") or "",
+                        "title": f"{p.get('title') or 'Producto'} (Vista previa del canal)",
+                        "url": p.get("url") or "",
+                        "cart_url": p.get("cart_url") or "",
+                        "image_url": p.get("image_url") or "",
+                        "alert_type": "price_error",
+                        "score": 90,
+                        "price": price,
+                        "reference_price": ref,
+                        "drop_pct": float(p.get("drop_from_median_pct") or 0.0),
+                        "margin_ars": max(0.0, ref - price),
+                        "max_csi": int(p.get("max_csi") or 0),
+                        "csi_value": float(p.get("csi_value") or 0.0),
+                        "fulfillment_tier": "alta",
+                        "liquidity": "alta",
+                        "reason": "Vista previa con producto real del catálogo",
+                    }
+            except Exception:
+                sample_alert = None
+
+        if sample_alert is None:
+            sample_alert = {
+                "id": 0,
+                "store_name": "Tienda de prueba",
+                "title": "Smart TV 55\" 4K QLED (Vista previa sin catálogo)",
+                "url": "",
+                "cart_url": "",
+                "image_url": "",
+                "alert_type": "price_error",
+                "score": 94,
+                "price": 249999.0,
+                "reference_price": 899999.0,
+                "drop_pct": 72.2,
+                "margin_ars": 650000.0,
+                "max_csi": 12,
+                "csi_value": 20833.0,
+                "fulfillment_tier": "alta",
+                "liquidity": "alta",
+                "reason": "Mensaje de prueba desde el panel local",
+            }
         text, reply_markup = format_channel_post(
             sample_alert,
             usd_rate,

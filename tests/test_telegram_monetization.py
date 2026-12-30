@@ -140,6 +140,14 @@ class TelegramMonetizationTests(unittest.TestCase):
         self.assertIn("Publicado en VIP hace 20 min", free_text)
         self.assertIn("https://t.me/cazador_vip_bot?start=vip", json.dumps(free_markup))
 
+    def test_unicode_fravega_url_encoded_for_telegram_buttons(self) -> None:
+        alert = self._insert_alert()
+        alert["url"] = "https://www.fravega.com/p/smart-tv-samsung-qled-4k-uhd-55”-qn55q6faag-502993/"
+        _, markup = format_channel_post(alert, 1600.0, self.base_settings, channel_kind="vip")
+        raw = json.dumps(markup)
+        self.assertIn("%E2%80%9D", raw)
+        self.assertNotIn("”", raw)
+
     def test_watchlist_hit_and_test_alert_never_auto_broadcast(self) -> None:
         wl_alert = self._insert_alert(alert_type="watchlist_hit", score=99)
         self.assertFalse(should_enqueue_for_channel(wl_alert, self.base_settings, "vip"))
