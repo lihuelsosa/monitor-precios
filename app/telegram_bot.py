@@ -7,6 +7,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import httpx
 
@@ -23,8 +24,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("monitor-precios.telegram")
 
-_PUBLIC_COMMANDS: frozenset[str] = frozenset({"/start", "/vip", "/planes", "/mi_estado"})
+_PUBLIC_COMMANDS: frozenset[str] = frozenset({"/start", "/vip", "/planes", "/mi_estado", "/invitar"})
 _STARS_PAYLOAD_RE = re.compile(r"^vip_stars:(\d{5,15}):(\d+)$")
+_REF_START_RE = re.compile(r"^/start(?:@\w+)?\s+ref_(\d{5,15})$", re.I)
+_INVITE_START_RE = re.compile(r"^/start(?:@\w+)?\s+invitar$", re.I)
 
 
 def _parse_allowed_user_ids(raw: str) -> set[str]:
@@ -213,8 +216,109 @@ class TelegramCommandBot:
             )
         if whop_url and whop_url.startswith("https://"):
             rows.append([{"text": "Pagar en USD (Whop)", "url": whop_url}])
+        if settings.get("tg_referral_enabled", True) and str(settings.get("tg_bot_username") or "").strip():
+            rdays = max(1, int(settings.get("tg_referral_reward_days") or 7))
+            rows.append([{"text": f"Ganar {rdays} días VIP gratis (Invitar amigos)", "callback_data": "sub:referral"}])
         rows.append([{"text": "Mi estado VIP", "callback_data": "sub:status"}])
         return text, {"inline_keyboard": rows}
+
+    def build_referral_message(self, user_id: str, settings: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        bot_user = str(settings.get("tg_bot_username") or "").strip().lstrip("@")
+        needed = max(1, int(settings.get("tg_referral_needed") or 3))
+        reward_days = max(1, int(settings.get("tg_referral_reward_days") or 7))
+        max_rewards = max(1, int(settings.get("tg_referral_max_rewards") or 3))
+        free_channel = str(settings.get("tg_free_channel_id") or "@cazadorpreciosar").strip()
+        stats = self.db.get_referral_stats(user_id)
+        rewards_earned = stats["rewarded_total"] // needed
+        progress = stats["verified_unrewarded"]
+        ref_link = f"https://t.me/{bot_user}?start=ref_{user_id}" if bot_user else ""
+        share_text = f"Mirá este canal de alertas de errores de precio y cuotas en 104 tiendas de Argentina ({free_channel}):"
+        share_url = (
+            f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={quote(share_text, safe='')}"
+            if ref_link
+            else ""
+        )
+
+        text = (
+            f"<b>Invitá {needed} amigos y ganá {reward_days} días de VIP gratis</b>\n\n"
+            f"Cada amigo que entre con tu enlace y se sume a {html.escape(free_channel)} te suma 1 invitación verificada.\n"
+            f"Progreso actual: <b>{progress} de {needed}</b> amigos verificados\n"
+            f"Premios ganados: <b>{rewards_earned} de {max_rewards}</b>\n\n"
+            + (f"Tu enlace personal:\n<code>{html.escape(ref_link)}</code>" if ref_link else "El bot aún no tiene usuario configurado.")
+        )
+        rows: list[list[dict[str, str]]] = []
+        if share_url:
+            rows.append([{"text": "Compartir mi enlace", "url": share_url}])
+        rows.append([{"text": "Ver planes VIP", "callback_data": "sub:plans"}])
+        return text, {"inline_keyboard": rows}
+
+    async def _is_member_of_free_channel(
+        self, client: httpx.AsyncClient, token: str, free_channel_id: str, user_id: str
+    ) -> bool:
+        if not (token and free_channel_id and str(user_id or "").isdigit()):
+            return False
+        try:
+            resp = await client.get(
+                f"https://api.telegram.org/bot{token}/getChatMember",
+                params={"chat_id": free_channel_id, "user_id": int(user_id)},
+                timeout=10.0,
+            )
+            data = resp.json()
+            if resp.status_code != 200 or not data.get("ok"):
+                return False
+            status = str(((data.get("result")) or {}).get("status") or "").lower()
+            return status in ("member", "administrator", "creator")
+        except Exception:
+            return False
+
+    async def _try_verify_referral(
+        self, client: httpx.AsyncClient, token: str, referred_uid: str, settings: dict[str, Any]
+    ) -> tuple[bool, str]:
+        if not settings.get("tg_referral_enabled", True):
+            return False, "disabled"
+        pending_ref = await asyncio.to_thread(self.db.get_pending_referrer, referred_uid)
+        if not pending_ref:
+            return False, "no_pending"
+        free_channel = str(settings.get("tg_free_channel_id") or "").strip()
+        is_member = await self._is_member_of_free_channel(client, token, free_channel, referred_uid)
+        if not is_member:
+            return False, "not_member"
+
+        needed = max(1, int(settings.get("tg_referral_needed") or 3))
+        reward_days = max(1, int(settings.get("tg_referral_reward_days") or 7))
+        max_rewards = max(1, int(settings.get("tg_referral_max_rewards") or 3))
+        res = await asyncio.to_thread(
+            self.db.verify_and_check_referral_reward, referred_uid, needed=needed, max_rewards=max_rewards
+        )
+        if not res.get("verified_now"):
+            return False, "already_verified"
+
+        ref_uid = str(res["referrer_user_id"])
+        if res.get("reward_unlocked") and self.subscriptions is not None:
+            earned = int(res["rewards_earned"])
+            await self.subscriptions.grant_vip_access(
+                client,
+                settings,
+                telegram_user_id=ref_uid,
+                days=reward_days,
+                payment_provider="referral",
+                payment_ref=f"ref:{ref_uid}:{earned}",
+                amount_paid=0.0,
+                currency="ARS",
+                notes=f"Premio referidos ({earned}/{max_rewards})",
+                send_dm=True,
+                notify_owner=True,
+            )
+            return True, "rewarded"
+
+        prog = int(res.get("progress") or 0)
+        await self._send(
+            client,
+            token,
+            ref_uid,
+            f"<b>Sumaste 1 amigo verificado</b>\n\nLlevás <b>{prog} de {needed}</b> para ganar {reward_days} días de VIP gratis.",
+        )
+        return True, "verified"
 
     def build_subscriber_status_message(self, user_id: str, settings: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         sub = self.db.get_subscriber(user_id)
@@ -513,7 +617,36 @@ class TelegramCommandBot:
     async def _handle_public_command(
         self, client: httpx.AsyncClient, token: str, chat_id: str, text: str, settings: dict[str, Any]
     ) -> None:
-        cmd = text.strip().split(maxsplit=1)[0].split("@")[0].lower()
+        raw = text.strip()
+        cmd = raw.split(maxsplit=1)[0].split("@")[0].lower()
+        if cmd == "/invitar" or _INVITE_START_RE.match(raw):
+            msg, markup = await asyncio.to_thread(self.build_referral_message, chat_id, settings)
+            await self._send(client, token, chat_id, msg, reply_markup=markup)
+            return
+
+        m_ref = _REF_START_RE.match(raw)
+        if m_ref and settings.get("tg_referral_enabled", True):
+            referrer_id = m_ref.group(1)
+            rec = await asyncio.to_thread(self.db.record_referral_pending, referrer_id, chat_id)
+            if rec == "created":
+                verified, state = await self._try_verify_referral(client, token, chat_id, settings)
+                if not verified and state == "not_member":
+                    free_ch = str(settings.get("tg_free_channel_id") or "").strip().lstrip("@")
+                    join_url = f"https://t.me/{free_ch}" if free_ch and not free_ch.startswith("-100") else ""
+                    rows: list[list[dict[str, str]]] = []
+                    if join_url:
+                        rows.append([{"text": f"1. Unirme a @{free_ch}", "url": join_url}])
+                    rows.append([{"text": "2. Ya me uní, validar invitación", "callback_data": "sub:verify_ref"}])
+                    await self._send(
+                        client,
+                        token,
+                        chat_id,
+                        "<b>Bienvenido a Cazador de Precios AR</b>\n\n"
+                        "Para validar la invitación de tu amigo, unite al canal público gratis y después tocá el botón de validación.",
+                        reply_markup={"inline_keyboard": rows},
+                    )
+                    return
+
         if cmd == "/mi_estado":
             msg, markup = await asyncio.to_thread(self.build_subscriber_status_message, chat_id, settings)
             await self._send(client, token, chat_id, msg, reply_markup=markup)
@@ -607,6 +740,24 @@ class TelegramCommandBot:
             await self._answer_callback(client, token, cb_id)
             text, markup = await asyncio.to_thread(self.build_subscriber_status_message, sender_id, settings)
             await self._send(client, token, sender_id, text, reply_markup=markup)
+            return
+
+        if data == "sub:referral":
+            await self._answer_callback(client, token, cb_id)
+            text, markup = await asyncio.to_thread(self.build_referral_message, sender_id, settings)
+            await self._send(client, token, sender_id, text, reply_markup=markup)
+            return
+
+        if data == "sub:verify_ref":
+            verified, state = await self._try_verify_referral(client, token, sender_id, settings)
+            if verified:
+                await self._answer_callback(client, token, cb_id, "Invitación validada")
+                text, markup = self.build_plans_message(settings)
+                await self._send(client, token, sender_id, "<b>Invitación validada, gracias por sumarte.</b>\n\n" + text, reply_markup=markup)
+            elif state == "not_member":
+                await self._answer_callback(client, token, cb_id, "Todavía no figurás en el canal gratis", show_alert=True)
+            else:
+                await self._answer_callback(client, token, cb_id, "No hay invitación pendiente")
             return
 
         if data == "sub:buy_stars":

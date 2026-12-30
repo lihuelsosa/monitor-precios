@@ -279,6 +279,71 @@ class TelegramMonetizationTests(unittest.TestCase):
         self.assertTrue(any(u.endswith("/unbanChatMember") for u in called_urls))
         self.assertEqual(self.db.get_subscriber("111222333")["status"], "expired")
 
+    def test_referral_anti_abuse_verification_and_reward_grant(self) -> None:
+        self.db.update_settings(
+            {
+                "tg_referral_enabled": True,
+                "tg_referral_needed": 3,
+                "tg_referral_reward_days": 7,
+                "tg_referral_max_rewards": 1,
+            }
+        )
+        settings = self.db.get_settings()
+
+        # Self-referral and duplicate friend rejected
+        self.assertEqual(self.db.record_referral_pending("100001", "100001"), "self_referral")
+        self.assertEqual(self.db.record_referral_pending("100001", "200001"), "created")
+        self.assertEqual(self.db.record_referral_pending("100002", "200001"), "already_referred")
+        self.assertEqual(self.db.record_referral_pending("100001", "200002"), "created")
+        self.assertEqual(self.db.record_referral_pending("100001", "200003"), "created")
+
+        # Fake non-member must NOT verify
+        async def _get_left(url: str, params: dict | None = None, **_kwargs):
+            return _FakeResp(200, {"ok": True, "result": {"status": "left"}})
+
+        fake_client = AsyncMock()
+        fake_client.get.side_effect = _get_left
+        ok, st = asyncio.run(self.bot._try_verify_referral(fake_client, settings["telegram_bot_token"], "200001", settings))
+        self.assertFalse(ok)
+        self.assertEqual(st, "not_member")
+
+        # Real members verify and 3rd unlocks +7 days VIP
+        async def _get_member(url: str, params: dict | None = None, **_kwargs):
+            return _FakeResp(200, {"ok": True, "result": {"status": "member"}})
+
+        async def _fake_post(url: str, json: dict | None = None, **_kwargs):
+            if url.endswith("/createChatInviteLink"):
+                return _FakeResp(200, {"ok": True, "result": {"invite_link": "https://t.me/+refvip"}})
+            return _FakeResp(200, {"ok": True, "result": {"message_id": 1}})
+
+        fake_client.get.side_effect = _get_member
+        fake_client.post.side_effect = _fake_post
+
+        ok1, st1 = asyncio.run(self.bot._try_verify_referral(fake_client, settings["telegram_bot_token"], "200001", settings))
+        ok2, st2 = asyncio.run(self.bot._try_verify_referral(fake_client, settings["telegram_bot_token"], "200002", settings))
+        ok3, st3 = asyncio.run(self.bot._try_verify_referral(fake_client, settings["telegram_bot_token"], "200003", settings))
+        self.assertEqual((ok1, st1), (True, "verified"))
+        self.assertEqual((ok2, st2), (True, "verified"))
+        self.assertEqual((ok3, st3), (True, "rewarded"))
+
+        sub = self.db.get_subscriber("100001")
+        self.assertIsNotNone(sub)
+        self.assertEqual(sub["payment_provider"], "referral")
+        self.assertEqual(self.db.get_monetization_stats()["verified_referrals"], 3)
+
+        # Max rewards cap (1) stops granting a 2nd free week even after 3 more friends
+        for uid in ("200004", "200005", "200006"):
+            self.db.record_referral_pending("100001", uid)
+            asyncio.run(self.bot._try_verify_referral(fake_client, settings["telegram_bot_token"], uid, settings))
+        self.assertEqual(self.db.get_referral_stats("100001")["rewarded_total"], 3)
+
+    def test_start_invitar_shows_share_link_and_progress(self) -> None:
+        self.assertTrue(is_public_command("/invitar"))
+        txt, markup = self.bot.build_referral_message("123456", self.db.get_settings())
+        self.assertIn("https://t.me/cazador_vip_bot?start=ref_123456", txt)
+        self.assertIn("0 de 3", txt)
+        self.assertIn("t.me/share/url", json.dumps(markup))
+
     def test_channel_milestone_100_notifies_owner_once(self) -> None:
         member_counts = iter([42, 100, 105])
         sent_texts: list[str] = []

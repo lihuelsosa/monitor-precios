@@ -1,0 +1,12 @@
+services:
+  monitor-precios:
+    build: .
+    container_name: monitor-precios
+    restart: unless-stopped
+    environment:
+      - TZ=America/Argentina/Buenos_Aires
+      - MONITOR_DATA_DIR=/app/data
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./data:/app/data

@@ -585,6 +585,17 @@ class Database:
                 created_at TEXT NOT NULL,
                 UNIQUE(provider, payment_ref)
             );
+
+            CREATE TABLE IF NOT EXISTS referrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                referrer_user_id TEXT NOT NULL,
+                referred_user_id TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                verified_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_user_id, status);
             """
         )
         self._conn.commit()
@@ -2318,6 +2329,12 @@ class Database:
                 ).fetchone()["c"]
                 or 0
             )
+            verified_referrals = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM referrals WHERE status IN ('verified', 'rewarded')"
+                ).fetchone()["c"]
+                or 0
+            )
             return {
                 "active_subscribers": active_count,
                 "expiring_48h": expiring_48h,
@@ -2327,9 +2344,118 @@ class Database:
                 "pending_vip": pending_vip,
                 "sent_vip_today": sent_vip_today,
                 "sent_free_today": sent_free_today,
+                "verified_referrals": verified_referrals,
             }
 
         if lock_needed:
             with self._lock:
                 return _query()
         return _query()
+
+    # ---------- Referrals ----------
+    def record_referral_pending(self, referrer_user_id: str, referred_user_id: str) -> str:
+        ref = str(referrer_user_id or "").strip()
+        target = str(referred_user_id or "").strip()
+        if not (ref.isdigit() and target.isdigit()):
+            return "invalid"
+        if ref == target:
+            return "self_referral"
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO referrals (referrer_user_id, referred_user_id, status, created_at) "
+                    "VALUES (?, ?, 'pending', ?)",
+                    (ref, target, utcnow_iso()),
+                )
+                return "created" if cur.rowcount else "already_referred"
+
+    def get_pending_referrer(self, referred_user_id: str) -> str | None:
+        target = str(referred_user_id or "").strip()
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT referrer_user_id FROM referrals WHERE referred_user_id = ? AND status = 'pending' LIMIT 1"
+        if lock_needed:
+            with self._lock:
+                row = conn.execute(sql, (target,)).fetchone()
+                return str(row["referrer_user_id"]) if row else None
+        row = conn.execute(sql, (target,)).fetchone()
+        return str(row["referrer_user_id"]) if row else None
+
+    def verify_and_check_referral_reward(
+        self, referred_user_id: str, *, needed: int = 3, max_rewards: int = 3
+    ) -> dict[str, Any]:
+        target = str(referred_user_id or "").strip()
+        need = max(1, int(needed))
+        cap = max(1, int(max_rewards))
+        now = utcnow_iso()
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT id, referrer_user_id, status FROM referrals WHERE referred_user_id = ?",
+                    (target,),
+                ).fetchone()
+                if not row or str(row["status"]) != "pending":
+                    return {"verified_now": False}
+                ref_uid = str(row["referrer_user_id"])
+                self._conn.execute(
+                    "UPDATE referrals SET status = 'verified', verified_at = ? WHERE id = ?",
+                    (now, int(row["id"])),
+                )
+                rewarded_count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) AS c FROM referrals WHERE referrer_user_id = ? AND status = 'rewarded'",
+                        (ref_uid,),
+                    ).fetchone()["c"]
+                    or 0
+                )
+                rewards_earned = rewarded_count // need
+                verified_ids = [
+                    int(r["id"])
+                    for r in self._conn.execute(
+                        "SELECT id FROM referrals WHERE referrer_user_id = ? AND status = 'verified' ORDER BY id ASC",
+                        (ref_uid,),
+                    ).fetchall()
+                ]
+                if rewards_earned < cap and len(verified_ids) >= need:
+                    to_reward = verified_ids[:need]
+                    placeholders = ",".join("?" for _ in to_reward)
+                    self._conn.execute(
+                        f"UPDATE referrals SET status = 'rewarded' WHERE id IN ({placeholders})",
+                        to_reward,
+                    )
+                    return {
+                        "verified_now": True,
+                        "referrer_user_id": ref_uid,
+                        "reward_unlocked": True,
+                        "progress": len(verified_ids) - need,
+                        "needed": need,
+                        "rewards_earned": rewards_earned + 1,
+                        "max_rewards": cap,
+                    }
+                return {
+                    "verified_now": True,
+                    "referrer_user_id": ref_uid,
+                    "reward_unlocked": False,
+                    "progress": len(verified_ids),
+                    "needed": need,
+                    "rewards_earned": rewards_earned,
+                    "max_rewards": cap,
+                }
+
+    def get_referral_stats(self, user_id: str) -> dict[str, int]:
+        uid = str(user_id or "").strip()
+        conn, lock_needed = self._get_read_conn()
+        sql = "SELECT status, COUNT(*) AS c FROM referrals WHERE referrer_user_id = ? GROUP BY status"
+        if lock_needed:
+            with self._lock:
+                rows = conn.execute(sql, (uid,)).fetchall()
+        else:
+            rows = conn.execute(sql, (uid,)).fetchall()
+        counts = {str(r["status"]): int(r["c"] or 0) for r in rows}
+        verified_unrewarded = counts.get("verified", 0)
+        rewarded_total = counts.get("rewarded", 0)
+        return {
+            "pending": counts.get("pending", 0),
+            "verified_unrewarded": verified_unrewarded,
+            "rewarded_total": rewarded_total,
+            "total_verified": verified_unrewarded + rewarded_total,
+        }

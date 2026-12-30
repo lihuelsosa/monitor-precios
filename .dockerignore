@@ -1,0 +1,17 @@
+.venv/
+.git/
+__pycache__/
+*.py[cod]
+data/
+*.db
+*.db-shm
+*.db-wal
+*.bak*
+*.log
+*.exe
+*.bat
+*.ps1
+launcher/
+tests/
+docs/
+.env

@@ -316,6 +316,10 @@ class SettingsPatch(BaseModel):
     tg_vip_price_ars: float | None = Field(default=None, ge=100, le=5_000_000)
     tg_vip_price_stars: int | None = Field(default=None, ge=0, le=100_000)
     tg_vip_duration_days: int | None = Field(default=None, ge=1, le=365)
+    tg_referral_enabled: bool | None = None
+    tg_referral_needed: int | None = Field(default=None, ge=1, le=20)
+    tg_referral_reward_days: int | None = Field(default=None, ge=1, le=60)
+    tg_referral_max_rewards: int | None = Field(default=None, ge=1, le=20)
     mp_payment_link: str | None = Field(default=None, max_length=400)
     mp_access_token: str | None = Field(default=None, max_length=300)
     whop_checkout_url: str | None = Field(default=None, max_length=400)
