@@ -112,17 +112,27 @@ def should_enqueue_for_channel(
     if not is_valid_telegram_token(token):
         return False
 
+    bot_user = str(settings.get("tg_bot_username") or "").strip().lstrip("@").lower()
+    vip_cid = str(settings.get("tg_vip_channel_id") or "").strip()
+    free_cid = str(settings.get("tg_free_channel_id") or "").strip()
+
     if kind == "vip":
         if not settings.get("tg_vip_enabled"):
             return False
-        if not is_valid_telegram_channel_id(str(settings.get("tg_vip_channel_id") or "")):
+        if not is_valid_telegram_channel_id(vip_cid):
+            return False
+        if bot_user and vip_cid.lower() == f"@{bot_user}":
             return False
         min_score = int(settings.get("tg_vip_min_score") or 0)
         return force or int(alert.get("score") or 0) >= min_score
 
     if not settings.get("tg_free_enabled"):
         return False
-    if not is_valid_telegram_channel_id(str(settings.get("tg_free_channel_id") or "")):
+    if not is_valid_telegram_channel_id(free_cid):
+        return False
+    if bot_user and free_cid.lower() == f"@{bot_user}":
+        return False
+    if not force and settings.get("tg_vip_enabled") and vip_cid and vip_cid.lower() == free_cid.lower():
         return False
     min_score = int(settings.get("tg_free_min_score") or 0)
     return force or int(alert.get("score") or 0) >= min_score

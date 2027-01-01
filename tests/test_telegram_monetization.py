@@ -625,6 +625,38 @@ class TelegramMonetizationTests(unittest.TestCase):
                 main_mod.subscriptions.db = orig_subs_db
                 main_mod.broadcaster.db = orig_bc_db
 
+    def test_channel_safety_guards_no_bot_self_or_duplicate_channel(self) -> None:
+        alert = {"id": 42, "alert_type": "historical_drop", "score": 90}
+        base = {
+            "telegram_bot_token": "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+            "tg_bot_username": "cazadorpreciosar_bot",
+            "tg_vip_enabled": True,
+            "tg_vip_channel_id": "@azadorpreciosmx",
+            "tg_vip_min_score": 75,
+            "tg_free_enabled": True,
+            "tg_free_channel_id": "@AZADORPRECIOSMX",
+            "tg_free_min_score": 78,
+        }
+        # Free must NOT enqueue when pointing to the same channel as enabled VIP (case-insensitive)
+        self.assertTrue(should_enqueue_for_channel(alert, base, "vip"))
+        self.assertFalse(should_enqueue_for_channel(alert, base, "free"))
+
+        # Neither VIP nor Free may enqueue to the bot's own @username
+        self_target = {
+            **base,
+            "tg_vip_channel_id": "-1005887857681",
+            "tg_free_channel_id": "@CazadorPreciosAR_Bot",
+        }
+        self.assertTrue(should_enqueue_for_channel(alert, self_target, "vip"))
+        self.assertFalse(should_enqueue_for_channel(alert, self_target, "free"))
+
+        self_vip = {**self_target, "tg_vip_channel_id": "@cazadorpreciosar_bot"}
+        self.assertFalse(should_enqueue_for_channel(alert, self_vip, "vip"))
+
+        # Separate real public channel works normally
+        clean = {**self_target, "tg_free_channel_id": "@cazadorpreciosar"}
+        self.assertTrue(should_enqueue_for_channel(alert, clean, "free"))
+
 
 if __name__ == "__main__":
     unittest.main()
