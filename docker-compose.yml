@@ -27,3 +27,18 @@ services:
       - "127.0.0.1:8766:8765"
     volumes:
       - ./data-mx:/app/data
+
+  # Chile instance: own DB, own Telegram bot and channels.
+  monitor-precios-cl:
+    build: .
+    container_name: monitor-precios-cl
+    restart: unless-stopped
+    profiles: ["cl"]
+    environment:
+      - TZ=America/Santiago
+      - MONITOR_COUNTRY=CL
+      - MONITOR_DATA_DIR=/app/data
+    ports:
+      - "127.0.0.1:8767:8765"
+    volumes:
+      - ./data-cl:/app/data

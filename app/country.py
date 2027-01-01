@@ -39,7 +39,11 @@ class CountryProfile:
 
     @property
     def price_scale(self) -> float:
-        return self.usd_rate_default / _AR_CALIBRATION_USD_RATE
+        if self.code == "CL":
+            return 950.0 / _AR_CALIBRATION_USD_RATE
+        if self.code == "MX":
+            return 18.5 / _AR_CALIBRATION_USD_RATE
+        return 1.0
 
     @property
     def tz(self) -> timezone:
@@ -93,6 +97,29 @@ PROFILES: dict[str, CountryProfile] = {
         stores_pitch="las principales tiendas de México",
         share_pitch="las principales tiendas de México",
     ),
+    "CL": CountryProfile(
+        code="CL",
+        name="Chile",
+        currency="CLP",
+        usd_rate_default=950.0,
+        usd_rate_min=700.0,
+        usd_rate_max=1_500.0,
+        fx_provider="open_er_api",
+        ml_site="MLC",
+        ml_domain="mercadolibre.cl",
+        vtex_country="CHL",
+        default_postal_code="8330000",
+        utc_offset_hours=-3,
+        tz_label="hora de Chile",
+        thousands_sep=".",
+        installments_label="cuotas",
+        installments_short="CUOTAS",
+        brand_name="Cazador de Precios CL",
+        locale_note="cl",
+        peak_windows_local=((23 * 60 + 50, 24 * 60), (0, 1 * 60 + 45), (8 * 60 + 55, 11 * 60 + 30)),
+        stores_pitch="tiendas principales de Chile",
+        share_pitch="tiendas principales de Chile",
+    ),
 }
 
 
@@ -121,4 +148,6 @@ def money(ars_calibrated: float) -> float:
     v = float(ars_calibrated) * COUNTRY.price_scale
     if COUNTRY.code == "AR":
         return float(ars_calibrated)
+    if COUNTRY.code == "CL":
+        return round(v, 0)
     return round(v, 2)

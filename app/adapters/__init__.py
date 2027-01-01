@@ -1,4 +1,6 @@
 from .base import StoreAdapter
+from .mexico_public import BodegaAurreraNextAdapter, SearsAlgoliaAdapter
+from .chile_html import AbcdinHtmlAdapter
 from .compragamer import CompraGamerAdapter
 from .hardgamers import HardGamersAdapter
 from .hcm import HcmMusicAdapter

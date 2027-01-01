@@ -21,6 +21,9 @@ from .adapters import (
     TiendanubeAdapter,
     VtexAdapter,
     WooStoreAdapter,
+    SearsAlgoliaAdapter,
+    BodegaAurreraNextAdapter,
+    AbcdinHtmlAdapter,
 )
 from .adapters.base import is_non_ars_currency, is_placeholder_price, is_safe_public_url
 from .analytics import classify_error_forensics, classify_liquidity
@@ -70,6 +73,12 @@ def build_adapters() -> dict[str, StoreAdapter]:
             adapters[cfg["id"]] = MagentoGqlAdapter(cfg)
         elif kind == "megatone":
             adapters[cfg["id"]] = MegatoneAdapter(cfg)
+        elif kind == "sears_algolia":
+            adapters[cfg["id"]] = SearsAlgoliaAdapter(cfg)
+        elif kind == "bodega_next":
+            adapters[cfg["id"]] = BodegaAurreraNextAdapter(cfg)
+        elif kind == "abcdin_html":
+            adapters[cfg["id"]] = AbcdinHtmlAdapter(cfg)
     return adapters
 
 

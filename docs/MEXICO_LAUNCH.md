@@ -4,8 +4,8 @@ La instancia MX usa el mismo código que la de Argentina, pero corre aparte: tie
 
 ## 1. Qué incluye
 
-- 13 tiendas verificadas con API pública:
-  - Retail y electrónica: Elektra, Chedraui, OfficeMax, Mixup, iShop Mixup, Sony Store, Whirlpool, Oster y Steren.
+- 15 tiendas verificadas con API pública o datos públicos indexados:
+  - Retail y electrónica: Elektra, Chedraui, OfficeMax, Mixup, iShop Mixup, Sony Store, Sears, Whirlpool, Oster, Steren y MOBO.
   - Hardware PC: MiPC, PCMIG y PC Digital.
   - Música: Audio Music.
 - Stock real por CP con simulación VTEX (`MEX`, CP por defecto `06600`, CDMX).
@@ -14,10 +14,12 @@ La instancia MX usa el mismo código que la de Argentina, pero corre aparte: tie
 - Tipo de cambio USD/MXN desde open.er-api.com.
 - Mercado Libre MX (`MLM`) queda listo pero apagado: necesita OAuth con una app registrada en developers.mercadolibre.com.mx.
 
-Hay tiendas que quedaron afuera:
+## Tiendas excluidas o desactivadas temporalmente
 
-- Coppel, DDTech, PCEL, Cyberpuerta, Liverpool, Walmart y otras, porque tienen anti-bot o una plataforma sin API soportada.
-- Las casas de música mexicanas casi todas usan Shopify, y todavía no hay adapter. Es el próximo paso si queremos cubrir sintes y pedales en MX.
+- Bodega Aurrera: la página entrega datos SSR, pero las respuestas varían con anti-bot y no quedó estable.
+- DDTech, Cyberpuerta y Liverpool: requieren Cloudflare, SPA o APIs privadas más complejas.
+- Coppel, Walmart, Sanborns y PCEL: los endpoints públicos probados bloquearon o no devolvieron datos consistentes.
+- Mercado Libre MX: espera OAuth antes de activarse.
 
 ## 2. Crear el bot y los canales
 

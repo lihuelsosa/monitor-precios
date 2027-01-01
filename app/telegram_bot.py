@@ -1140,7 +1140,7 @@ class TelegramCommandBot:
                             "timeout": 25,
                             "offset": self._offset,
                             "allowed_updates": json.dumps(
-                                ["message", "callback_query", "pre_checkout_query", "chat_member", "chat_join_request"]
+                                ["message", "channel_post", "callback_query", "pre_checkout_query", "chat_member", "chat_join_request"]
                             ),
                         },
                     )
@@ -1155,6 +1155,16 @@ class TelegramCommandBot:
                     data = resp.json()
                     for upd in data.get("result") or []:
                         self._offset = max(self._offset, int(upd["update_id"]) + 1)
+
+                        channel_post = upd.get("channel_post") or {}
+                        if channel_post:
+                            channel_chat = channel_post.get("chat") or {}
+                            logger.info(
+                                "Channel update observed: chat_id=%s title=%s",
+                                channel_chat.get("id"),
+                                channel_chat.get("title", ""),
+                            )
+                            continue
 
                         try:
                             await self._track_update(client, token, owner_chat, upd, settings)

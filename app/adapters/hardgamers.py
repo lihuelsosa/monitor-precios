@@ -195,7 +195,11 @@ class HardGamersAdapter(StoreAdapter):
             for snap in cards:
                 seen[snap.external_id] = dedupe_snapshots(seen.get(snap.external_id), snap)
 
-        if queries_failed == len(queries) or (not seen and len(queries) > 0 and queries_failed / len(queries) >= 0.8):
+        is_rate_limited = "HTTP 429" in last_error
+        if not is_rate_limited and (
+            queries_failed == len(queries)
+            or (not seen and len(queries) > 0 and queries_failed / len(queries) >= 0.8)
+        ):
             raise RuntimeError(f"{self.store_id}: {queries_failed}/{len(queries)} queries failed ({last_error})")
 
         return list(seen.values())
