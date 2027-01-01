@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
+
+from app.adapters.vtex import VtexAdapter
 
 from app.adapters.base import (
     is_non_ars_currency,
@@ -49,6 +52,31 @@ class AdapterParsersTests(unittest.TestCase):
         self.assertIsNone(normalize_list_price(500_000.0, 400_000.0))
         self.assertIsNone(normalize_list_price(500_000.0, 50_000_000.0))
         self.assertEqual(normalize_list_price(500_000.0, 750_000.0), 750_000.0)
+
+    def test_vtex_skip_delivery_simulation(self) -> None:
+        adapter = VtexAdapter(
+            {
+                "id": "demo_cl",
+                "name": "Demo CL",
+                "adapter": "vtex",
+                "base_url": "https://www.electrolux.cl",
+                "skip_delivery_simulation": True,
+                "official_seller_tokens": ["electrolux"],
+                "queries": [],
+            }
+        )
+        res = asyncio.run(
+            adapter.check_delivery(
+                client=None,  # type: ignore[arg-type]
+                sku_id="123",
+                seller_id="1",
+                external_id="123",
+                postal_code="7500000",
+            )
+        )
+        self.assertEqual(res["supported"], False)
+        self.assertEqual(res["deliverable"], True)
+        self.assertEqual(res["postal_code"], "7500000")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,12 @@ La instancia MX usa el mismo código que la de Argentina, pero corre aparte: tie
 
 ## 1. Qué incluye
 
-- 15 tiendas verificadas con API pública o datos públicos indexados:
+- 35 tiendas verificadas con API pública o datos públicos indexados:
   - Retail y electrónica: Elektra, Chedraui, OfficeMax, Mixup, iShop Mixup, Sony Store, Sears, Whirlpool, Oster, Steren y MOBO.
+  - Línea blanca y hogar: Maytag, Acros, T-fal, Kärcher, Colchas Concord, Dormimundo y Miniso.
   - Hardware PC: MiPC, PCMIG y PC Digital.
   - Música: Audio Music.
+  - Deportes, moda, belleza, salud, libros y juguetes: Deportes Martí, ASICS, The North Face, Charly, Timberland, Vans, Levi's, Studio F, Julio, Sally Beauty, GNC, Librerías Gandhi y Juguetrón.
 - Stock real por CP con simulación VTEX (`MEX`, CP por defecto `06600`, CDMX).
 - Meses sin intereses (MSI) detectados en VTEX: Elektra e iShop hasta 24, Chedraui 18.
 - Precios en MXN con formato local `$12,499`. Los umbrales de detección se reescalan solos desde los de AR (`app/country.py`).

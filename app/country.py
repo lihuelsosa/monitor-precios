@@ -71,8 +71,8 @@ PROFILES: dict[str, CountryProfile] = {
         brand_name="Cazador de Precios AR",
         locale_note="ar",
         peak_windows_local=((23 * 60 + 50, 24 * 60), (0, 1 * 60 + 45), (8 * 60 + 55, 11 * 60 + 30)),
-        stores_pitch="46 tiendas de Argentina",
-        share_pitch="104 tiendas de Argentina",
+        stores_pitch="112 tiendas de Argentina",
+        share_pitch="112 tiendas de Argentina",
     ),
     "MX": CountryProfile(
         code="MX",
@@ -94,8 +94,8 @@ PROFILES: dict[str, CountryProfile] = {
         brand_name="Cazador de Precios MX",
         locale_note="mx",
         peak_windows_local=((23 * 60 + 50, 24 * 60), (0, 1 * 60 + 45), (8 * 60 + 55, 11 * 60 + 30)),
-        stores_pitch="las principales tiendas de México",
-        share_pitch="las principales tiendas de México",
+        stores_pitch="35 tiendas de México",
+        share_pitch="35 tiendas de México",
     ),
     "CL": CountryProfile(
         code="CL",
@@ -108,7 +108,7 @@ PROFILES: dict[str, CountryProfile] = {
         ml_site="MLC",
         ml_domain="mercadolibre.cl",
         vtex_country="CHL",
-        default_postal_code="8330000",
+        default_postal_code="7500000",
         utc_offset_hours=-3,
         tz_label="hora de Chile",
         thousands_sep=".",
@@ -117,8 +117,8 @@ PROFILES: dict[str, CountryProfile] = {
         brand_name="Cazador de Precios CL",
         locale_note="cl",
         peak_windows_local=((23 * 60 + 50, 24 * 60), (0, 1 * 60 + 45), (8 * 60 + 55, 11 * 60 + 30)),
-        stores_pitch="tiendas principales de Chile",
-        share_pitch="tiendas principales de Chile",
+        stores_pitch="23 tiendas de Chile",
+        share_pitch="23 tiendas de Chile",
     ),
 }
 

@@ -465,6 +465,8 @@ class VtexAdapter(StoreAdapter):
         url: str = "",
     ) -> dict[str, Any]:
         cp = re.sub(r"\D+", "", str(postal_code or ""))
+        if self.cfg.get("skip_delivery_simulation"):
+            return {"supported": False, "deliverable": True, "postal_code": cp, "message": ""}
         if not cp:
             return {"supported": False, "deliverable": True, "postal_code": "", "message": ""}
 

@@ -15,7 +15,7 @@ _MX_SCRIPT = textwrap.dedent(
     import tempfile
     from pathlib import Path
     from app.country import COUNTRY, LOCAL_CURRENCY, money, fmt_money
-    from app.stores_catalog import DEFAULT_STORES, DEFAULT_SETTINGS
+    from app.stores_catalog import DEFAULT_STORES, DEFAULT_SETTINGS, get_store_vertical
     from app.notifier import format_ars, format_currency
     from app.adapters.base import is_non_ars_currency
     from app.analytics import HUNTING_PROFILES, classify_error_forensics
@@ -31,6 +31,16 @@ _MX_SCRIPT = textwrap.dedent(
 
     ids = [s["id"] for s in DEFAULT_STORES]
     assert len(ids) == len(set(ids)), "duplicate store ids"
+    enabled = [s for s in DEFAULT_STORES if s.get("enabled")]
+    assert len(enabled) >= 35, f"expected >=35 enabled MX stores, got {len(enabled)}"
+    for key in ("maytag_mx", "marti_mx", "gandhi_mx", "karcher_mx", "charly_mx", "dormimundo_mx"):
+        assert key in ids, f"missing MX store {key}"
+    for s in DEFAULT_STORES:
+        if s.get("adapter") == "vtex":
+            tokens = [str(t).strip().lower() for t in s.get("official_seller_tokens", [])]
+            assert "1" not in tokens, f"bare '1' token in {s['id']}"
+    for s in enabled:
+        assert get_store_vertical(s["id"]) != "general", f"missing vertical for {s['id']}"
     assert "fravega" not in ids, "AR store leaked into MX catalog"
     ml = next(s for s in DEFAULT_STORES if s["id"] == "mercadolibre")
     assert ml["base_url"].endswith("mercadolibre.com.mx")
