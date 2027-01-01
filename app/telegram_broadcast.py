@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -42,11 +43,32 @@ _ALERT_KIND_LABELS: dict[str, str] = {
     "watchlist_hit": "OBJETIVO ALCANZADO",
 }
 
+_ALERT_KIND_ICONS: dict[str, str] = {
+    "spec_outlier": "🚨",
+    "digit_error": "🚨",
+    "price_error": "🚨",
+    "market_outlier": "🔥",
+    "csi_deal": "💳",
+    "historical_drop": "📉",
+    "list_discount": "🏷️",
+    "watchlist_hit": "🎯",
+}
+
+_BRAND_DIR = Path(__file__).resolve().parent.parent / "assets" / "brand"
+_DAILY_RECAP_HOUR_LOCAL = 21
+_DAILY_RECAP_KV_KEY = "daily_recap_last_date"
+
 _TIER_LABELS: dict[str, str] = {
     "alta": "Alto (despacho automático)",
     "media": "Medio",
     "baja": "Bajo (revisión manual)",
 }
+
+
+def _format_score_bar(score: int, width: int = 10) -> str:
+    clamped = max(0, min(100, int(score)))
+    filled = round((clamped / 100.0) * width)
+    return ("█" * filled) + ("░" * (width - filled))
 
 
 def is_valid_telegram_channel_id(raw: str) -> bool:
@@ -152,6 +174,7 @@ def format_channel_post(
     currency = str(settings.get("broadcast_currency") or LOCAL_CURRENCY).strip().upper()
     alert_type = str(alert.get("alert_type") or "")
     label = _ALERT_KIND_LABELS.get(alert_type, "OPORTUNIDAD DE PRECIO")
+    icon = _ALERT_KIND_ICONS.get(alert_type, "📉")
     prefix = "[PRUEBA] " if is_test else ""
 
     drop_pct = float(alert.get("drop_pct") or 0.0)
@@ -173,65 +196,178 @@ def format_channel_post(
     margin_str = format_currency(margin, currency) if margin > 0 else ""
 
     lines: list[str] = [
-        f"<b>{html.escape(prefix + label)} (-{drop_pct:.0f}%)</b>",
+        f"{icon} <b>{html.escape(prefix + label)} (-{drop_pct:.0f}%)</b>",
         "",
         f"<b>{html.escape(title)}</b>",
     ]
     if store:
-        lines.append(f"Tienda: {html.escape(store)}")
-    lines.append(f"Precio actual: <b>{html.escape(price_display)}</b>")
+        lines.append(f"🏪 {html.escape(store)}")
+    lines.append("")
     if ref_str:
-        if margin_str:
-            lines.append(f"Referencia: {html.escape(ref_str)} (ahorro {html.escape(margin_str)})")
-        else:
-            lines.append(f"Referencia: {html.escape(ref_str)}")
+        lines.append(f"💰 <b>{html.escape(price_display)}</b>  <s>{html.escape(ref_str)}</s>")
+    else:
+        lines.append(f"💰 <b>{html.escape(price_display)}</b>")
+    if margin_str:
+        lines.append(f"Ahorro estimado: <b>{html.escape(margin_str)}</b>")
 
     csi_n = int(alert.get("max_csi") or 0)
     csi_v = float(alert.get("csi_value") or 0.0)
     if csi_n >= 2 and csi_v > 0:
-        lines.append(f"Financiación: {csi_n} {COUNTRY.installments_label} de {html.escape(format_currency(csi_v, currency))}")
+        lines.append(f"💳 {csi_n} {COUNTRY.installments_label} de <b>{html.escape(format_currency(csi_v, currency))}</b>")
 
     if kind == "vip":
+        extra_bits: list[str] = []
         ftier = str(alert.get("fulfillment_tier") or "")
         liq = str(alert.get("liquidity") or "").strip()
-        extra_bits: list[str] = []
         if ftier in _TIER_LABELS:
             extra_bits.append(f"Cumplimiento: {_TIER_LABELS[ftier]}")
         if liq:
             extra_bits.append(f"liquidez {liq}")
+        if score > 0 or extra_bits:
+            lines.append("")
+        if score > 0:
+            bar = _format_score_bar(score)
+            lines.append(f"Señal: <code>{bar}</code> <b>{score}/100</b>")
         if extra_bits:
             lines.append(", ".join(extra_bits))
-        if score > 0:
-            lines.append(f"Puntaje: {score}/100")
+        reason = str(alert.get("reason") or "").strip()
+        if reason:
+            lines.append(f"<blockquote>{html.escape(reason[:180])}</blockquote>")
     else:
         shown_delay = max(1, int(delay_minutes or settings.get("tg_free_delay_minutes") or 20))
         lines.append("")
-        lines.append(f"Publicado en VIP hace {shown_delay} min")
+        lines.append(
+            f"<blockquote>⏱️ Publicado en VIP hace {shown_delay} min\n"
+            "En el canal VIP sale al instante con link directo al carrito.</blockquote>"
+        )
 
-    reason = str(alert.get("reason") or "").strip()
-    if kind == "vip" and reason:
-        lines.append(f"Detalle: {html.escape(reason[:240])}")
-
-    text = truncate_lines_safe("\n".join(lines), 3800)
+    text = truncate_lines_safe("\n".join(lines), 980)
 
     safe_url = _encode_telegram_url(str(alert.get("url") or ""))
     safe_cart = _encode_telegram_url(str(alert.get("cart_url") or ""))
+    bot_user = str(settings.get("tg_bot_username") or "").strip().lstrip("@")
     keyboard_rows: list[list[dict[str, str]]] = []
     if kind == "vip":
         action_row: list[dict[str, str]] = []
-        if safe_url:
-            action_row.append({"text": "Abrir producto", "url": safe_url})
         if safe_cart:
-            action_row.append({"text": "Directo al carrito", "url": safe_cart})
+            action_row.append({"text": "🛒 Directo al carrito", "url": safe_cart})
+        if safe_url:
+            action_row.append({"text": "🔎 Abrir producto", "url": safe_url})
         if action_row:
             keyboard_rows.append(action_row)
     else:
         if safe_url:
-            keyboard_rows.append([{"text": "Ver producto", "url": safe_url}])
+            keyboard_rows.append([{"text": "🔎 Ver producto", "url": safe_url}])
+        cta_row: list[dict[str, str]] = []
         cta_url = _resolve_vip_cta_url(settings)
         if cta_url:
-            keyboard_rows.append([{"text": "Entrar al VIP en tiempo real", "url": cta_url}])
+            cta_row.append({"text": "⚡ Entrar al VIP en tiempo real", "url": cta_url})
+        if settings.get("tg_referral_enabled", True) and bot_user and _BOT_USER_RE.match(bot_user):
+            rdays = max(1, int(settings.get("tg_referral_reward_days") or 7))
+            cta_row.append({"text": f"🎁 {rdays} días gratis", "url": f"https://t.me/{bot_user}?start=invitar"})
+        if cta_row:
+            keyboard_rows.append(cta_row)
 
+    reply_markup: dict[str, Any] = {"inline_keyboard": keyboard_rows} if keyboard_rows else {}
+    return text, reply_markup
+
+
+def format_daily_recap_post(
+    alerts: list[dict[str, Any]],
+    usd_rate: float,
+    settings: dict[str, Any],
+    *,
+    channel_kind: str,
+    date_label: str,
+) -> tuple[str, dict[str, Any]]:
+    """Build daily top opportunities recap caption (<= 980 chars) without slop separators."""
+    kind = str(channel_kind or "free").strip().lower()
+    currency = str(settings.get("broadcast_currency") or LOCAL_CURRENCY).strip().upper()
+    seen_keys: set[str] = set()
+    unique_alerts: list[dict[str, Any]] = []
+    for a in sorted(
+        alerts,
+        key=lambda x: (int(x.get("score") or 0), float(x.get("drop_pct") or 0.0)),
+        reverse=True,
+    ):
+        pk = str(a.get("product_key") or a.get("url") or a.get("title") or "")
+        if pk and pk in seen_keys:
+            continue
+        if pk:
+            seen_keys.add(pk)
+        unique_alerts.append(a)
+
+    top_items = unique_alerts[:4]
+    max_drop = max((float(a.get("drop_pct") or 0.0) for a in unique_alerts), default=0.0)
+    max_margin = max(
+        (
+            float(a.get("margin_ars") or max(0.0, float(a.get("reference_price") or 0.0) - float(a.get("price") or 0.0)))
+            for a in unique_alerts
+        ),
+        default=0.0,
+    )
+
+    lines: list[str] = [
+        f"📊 <b>RESUMEN DEL DÍA ({html.escape(date_label)})</b>",
+        f"<b>{len(unique_alerts)}</b> oportunidades en las últimas 24 h",
+    ]
+    if max_drop > 0 or max_margin > 0:
+        parts: list[str] = []
+        if max_drop > 0:
+            parts.append(f"mayor caída <b>-{max_drop:.0f}%</b>")
+        if max_margin > 0:
+            parts.append(f"ahorro máx. <b>{html.escape(format_currency(max_margin, currency))}</b>")
+        lines.append(", ".join(parts).capitalize())
+    lines.append("")
+
+    for idx, a in enumerate(top_items, start=1):
+        title_short = str(a.get("title") or "Producto").strip()
+        if len(title_short) > 48:
+            title_short = title_short[:45].rstrip() + "…"
+        store = str(a.get("store_name") or "").strip()
+        drop = float(a.get("drop_pct") or 0.0)
+        price = float(a.get("price") or 0.0)
+        ref = float(a.get("reference_price") or 0.0)
+        safe_url = _encode_telegram_url(str(a.get("url") or ""))
+        title_html = (
+            f'<a href="{html.escape(safe_url, quote=True)}">{html.escape(title_short)}</a>'
+            if safe_url
+            else html.escape(title_short)
+        )
+        p_str = html.escape(format_currency(price, currency))
+        r_str = f" <s>{html.escape(format_currency(ref, currency))}</s>" if ref > price > 0 else ""
+        store_str = f", {html.escape(store)}" if store else ""
+        lines.append(f"{idx}. <b>-{drop:.0f}%</b> {title_html}{store_str}\n   {p_str}{r_str}")
+
+    bot_user = str(settings.get("tg_bot_username") or "").strip().lstrip("@")
+    keyboard_rows: list[list[dict[str, str]]] = []
+    if kind == "vip":
+        lines.append("")
+        lines.append("<blockquote>Gracias por estar en el VIP. Seguimos escaneando 24/7.</blockquote>")
+        if bot_user and _BOT_USER_RE.match(bot_user):
+            keyboard_rows.append(
+                [
+                    {"text": "📋 Mi estado VIP", "url": f"https://t.me/{bot_user}?start=mi_estado"},
+                    {"text": "🎁 Sumar días gratis", "url": f"https://t.me/{bot_user}?start=invitar"},
+                ]
+            )
+    else:
+        delay_min = max(1, int(settings.get("tg_free_delay_minutes") or 20))
+        lines.append("")
+        lines.append(
+            f"<blockquote>Estas oportunidades salieron en VIP {delay_min} min antes con link directo al carrito.</blockquote>"
+        )
+        cta_row: list[dict[str, str]] = []
+        cta_url = _resolve_vip_cta_url(settings)
+        if cta_url:
+            cta_row.append({"text": "⚡ Entrar al VIP en tiempo real", "url": cta_url})
+        if settings.get("tg_referral_enabled", True) and bot_user and _BOT_USER_RE.match(bot_user):
+            rdays = max(1, int(settings.get("tg_referral_reward_days") or 7))
+            cta_row.append({"text": f"🎁 {rdays} días gratis", "url": f"https://t.me/{bot_user}?start=invitar"})
+        if cta_row:
+            keyboard_rows.append(cta_row)
+
+    text = truncate_lines_safe("\n".join(lines), 980)
     reply_markup: dict[str, Any] = {"inline_keyboard": keyboard_rows} if keyboard_rows else {}
     return text, reply_markup
 
@@ -636,11 +772,114 @@ class TelegramBroadcaster:
                     }
         return out
 
+    async def _send_local_photo_or_message(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        chat_id: str,
+        photo_path: Path,
+        caption: str,
+        reply_markup: dict[str, Any],
+    ) -> tuple[bool, int | None, str]:
+        base = f"https://api.telegram.org/bot{token}"
+        if photo_path.exists() and len(caption) <= 1000:
+            data: dict[str, str] = {
+                "chat_id": chat_id,
+                "caption": caption,
+                "parse_mode": "HTML",
+            }
+            if reply_markup:
+                data["reply_markup"] = json.dumps(reply_markup)
+            try:
+                raw_bytes = await asyncio.to_thread(photo_path.read_bytes)
+                resp = await client.post(
+                    f"{base}/sendPhoto",
+                    data=data,
+                    files={"photo": (photo_path.name, raw_bytes, "image/jpeg")},
+                    timeout=20.0,
+                    follow_redirects=False,
+                )
+                if resp.status_code == 200:
+                    mid = ((resp.json().get("result")) or {}).get("message_id")
+                    return True, int(mid) if mid is not None else None, ""
+                logger.info(
+                    "Local sendPhoto fallback to sendMessage (HTTP %s): %s",
+                    resp.status_code,
+                    redact_secrets(resp.text[:120]),
+                )
+            except Exception as exc:
+                logger.info("Local sendPhoto fallback to sendMessage (%s)", redact_secrets(type(exc).__name__))
+        return await self._send_channel_message(client, token, chat_id, caption, reply_markup, image_url="")
+
+    async def send_daily_recap(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        force: bool = False,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        local_dt = now_dt.astimezone(COUNTRY.tz)
+        today_str = local_dt.strftime("%Y-%m-%d")
+
+        if not force:
+            if local_dt.hour < _DAILY_RECAP_HOUR_LOCAL:
+                return {"ok": False, "skipped": "before_hour"}
+            last_sent = await asyncio.to_thread(self.db.load_kv_internal, _DAILY_RECAP_KV_KEY)
+            if str(last_sent or "") == today_str:
+                return {"ok": False, "skipped": "already_sent_today"}
+
+        settings = self.db.get_settings()
+        token = str(settings.get("telegram_bot_token") or "").strip()
+        if not is_valid_telegram_token(token):
+            return {"ok": False, "skipped": "invalid_token"}
+
+        since_iso = (now_dt - timedelta(hours=24)).isoformat(timespec="seconds")
+        alerts = await asyncio.to_thread(self.db.list_alerts_since, since_iso, min_score=60, limit=150)
+        unique_keys = {str(a.get("product_key") or a.get("url") or a.get("title") or "") for a in alerts}
+        unique_keys.discard("")
+        if len(unique_keys) < 2:
+            return {"ok": False, "skipped": "insufficient_alerts", "count": len(unique_keys)}
+
+        usd_rate = float(self.fx.get_rate(settings.get("usd_rate_source", "bolsa")))
+        date_label = local_dt.strftime("%d/%m")
+        photo_path = _BRAND_DIR / f"recap_{COUNTRY.code.lower()}.jpg"
+        bot_user = str(settings.get("tg_bot_username") or "").strip().lstrip("@").lower()
+        vip_cid = str(settings.get("tg_vip_channel_id") or "").strip()
+        free_cid = str(settings.get("tg_free_channel_id") or "").strip()
+
+        results: dict[str, Any] = {}
+        sent_any = False
+        for kind, enabled_key, cid in (
+            ("vip", "tg_vip_enabled", vip_cid),
+            ("free", "tg_free_enabled", free_cid),
+        ):
+            if not settings.get(enabled_key) or not is_valid_telegram_channel_id(cid):
+                continue
+            if bot_user and cid.lower() == f"@{bot_user}":
+                continue
+            if kind == "free" and settings.get("tg_vip_enabled") and vip_cid and vip_cid.lower() == free_cid.lower():
+                continue
+            caption, reply_markup = format_daily_recap_post(
+                alerts, usd_rate, settings, channel_kind=kind, date_label=date_label
+            )
+            ok, msg_id, err = await self._send_local_photo_or_message(
+                client, token, cid, photo_path, caption, reply_markup
+            )
+            results[kind] = {"ok": ok, "message_id": msg_id, "error": err}
+            if ok:
+                sent_any = True
+
+        if sent_any:
+            await asyncio.to_thread(self.db.save_kv_internal, _DAILY_RECAP_KV_KEY, today_str)
+        return {"ok": sent_any, "date": today_str, "unique_alerts": len(unique_keys), "channels": results}
+
     async def _worker_loop(self) -> None:
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
             while not self._stop.is_set():
                 try:
                     await self.process_due_once(client)
+                    await self.send_daily_recap(client)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

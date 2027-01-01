@@ -40,6 +40,7 @@ _SOURCE_LABELS: dict[str, str] = {
 _STARS_PAYLOAD_RE = re.compile(r"^vip_stars:(\d{5,15}):(\d+)$")
 _REF_START_RE = re.compile(r"^/start(?:@\w+)?\s+ref_(\d{5,15})$", re.I)
 _INVITE_START_RE = re.compile(r"^/start(?:@\w+)?\s+invitar$", re.I)
+_STATUS_START_RE = re.compile(r"^/start(?:@\w+)?\s+mi_estado$", re.I)
 
 
 def _parse_allowed_user_ids(raw: str) -> set[str]:
@@ -722,7 +723,7 @@ class TelegramCommandBot:
             await self._send(client, token, chat_id, f"Tu ID de Telegram es <code>{html.escape(chat_id)}</code>")
             return
 
-        if cmd == "/mi_estado":
+        if cmd == "/mi_estado" or _STATUS_START_RE.match(raw):
             msg, markup = await asyncio.to_thread(self.build_subscriber_status_message, chat_id, settings)
             await self._send(client, token, chat_id, msg, reply_markup=markup)
             return

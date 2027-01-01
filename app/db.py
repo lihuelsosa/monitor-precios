@@ -1733,6 +1733,26 @@ class Database:
             self._stats_cache = None
             return (cur.rowcount or 0) > 0
 
+    def list_alerts_since(
+        self,
+        since_iso: str,
+        *,
+        min_score: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        sql = (
+            "SELECT * FROM alerts "
+            "WHERE created_at >= ? AND alert_type != 'watchlist_hit' AND score >= ? "
+            "ORDER BY score DESC, drop_pct DESC, id DESC LIMIT ?"
+        )
+        params = (str(since_iso), int(min_score), safe_limit)
+        conn, lock_needed = self._get_read_conn()
+        if lock_needed:
+            with self._lock:
+                return [dict(r) for r in conn.execute(sql, params).fetchall()]
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
     # ---------- Watch Rules ----------
     def list_watch_rules(self) -> list[dict[str, Any]]:
         conn, lock_needed = self._get_read_conn()

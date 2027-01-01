@@ -657,6 +657,88 @@ class TelegramMonetizationTests(unittest.TestCase):
         clean = {**self_target, "tg_free_channel_id": "@cazadorpreciosar"}
         self.assertTrue(should_enqueue_for_channel(alert, clean, "free"))
 
+    def test_polished_format_daily_recap_and_status_deeplink(self) -> None:
+        from app.telegram_broadcast import format_daily_recap_post
+
+        a1 = self._insert_alert(alert_type="price_error", score=92)
+        a2 = self._insert_alert(alert_type="historical_drop", score=86)
+        vip_text, vip_markup = format_channel_post(a1, 1600.0, self.base_settings, channel_kind="vip")
+        free_text, free_markup = format_channel_post(
+            a1, 1600.0, self.base_settings, channel_kind="free", delay_minutes=20
+        )
+        for txt in (vip_text, free_text):
+            self.assertLessEqual(len(txt), 1000)
+            for forbidden in ("·", "•", "▪", "|", "———"):
+                self.assertNotIn(forbidden, txt)
+        self.assertIn("<s>", vip_text)
+        self.assertIn("█", vip_text)
+        self.assertIn("<blockquote>", vip_text)
+        self.assertIn("<blockquote>", free_text)
+        self.assertIn("7 días gratis", json.dumps(free_markup, ensure_ascii=False))
+        self.assertIn("?start=invitar", json.dumps(free_markup))
+        self.assertIn("Directo al carrito", json.dumps(vip_markup))
+        self.assertIn("Abrir producto", json.dumps(vip_markup))
+
+        # Daily recap dedupes by product_key and distinguishes Free vs VIP CTAs
+        recap_free, r_free_kb = format_daily_recap_post(
+            [a1, a1, a2], 1600.0, self.base_settings, channel_kind="free", date_label="01/01"
+        )
+        recap_vip, r_vip_kb = format_daily_recap_post(
+            [a1, a2], 1600.0, self.base_settings, channel_kind="vip", date_label="01/01"
+        )
+        for txt in (recap_free, recap_vip):
+            self.assertLessEqual(len(txt), 1000)
+            self.assertIn("<b>2</b> oportunidades", txt)
+            for forbidden in ("·", "•", "▪", "|", "———"):
+                self.assertNotIn(forbidden, txt)
+        self.assertIn("?start=vip", json.dumps(r_free_kb))
+        self.assertIn("?start=mi_estado", json.dumps(r_vip_kb))
+
+        # send_daily_recap skips if < 2 unique alerts, sends once per local date
+        sent_calls: list[str] = []
+
+        async def _fake_post(url: str, **_kwargs):
+            sent_calls.append(url)
+            return _FakeResp(200, {"ok": True, "result": {"message_id": 88}})
+
+        fake_client = AsyncMock()
+        fake_client.post.side_effect = _fake_post
+
+        # Before 21:00 local skips unless forced
+        morning_utc = datetime(2027, 1, 2, 14, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            asyncio.run(self.broadcaster.send_daily_recap(fake_client, now_utc=morning_utc))["skipped"],
+            "before_hour",
+        )
+        night_utc = datetime(2027, 1, 2, 1, 0, tzinfo=timezone.utc)  # 22:00 UTC-3 on 2027-01-01
+        res1 = asyncio.run(self.broadcaster.send_daily_recap(fake_client, now_utc=night_utc))
+        self.assertTrue(res1["ok"])
+        self.assertEqual(len(sent_calls), 2)  # vip + free
+        res2 = asyncio.run(self.broadcaster.send_daily_recap(fake_client, now_utc=night_utc))
+        self.assertEqual(res2["skipped"], "already_sent_today")
+        self.assertEqual(len(sent_calls), 2)
+
+        # Deep link /start mi_estado
+        dm_texts: list[str] = []
+
+        async def _fake_dm(url: str, json: dict | None = None, **_kwargs):
+            if url.endswith("/sendMessage") and json:
+                dm_texts.append(str(json.get("text") or ""))
+            return _FakeResp(200, {"ok": True, "result": {"message_id": 1}})
+
+        dm_client = AsyncMock()
+        dm_client.post.side_effect = _fake_dm
+        asyncio.run(
+            self.bot._handle_public_command(
+                dm_client,
+                self.base_settings["telegram_bot_token"],
+                "555666777",
+                "/start mi_estado",
+                self.base_settings,
+            )
+        )
+        self.assertTrue(any("Estado VIP" in t or "acceso VIP" in t for t in dm_texts))
+
 
 if __name__ == "__main__":
     unittest.main()
